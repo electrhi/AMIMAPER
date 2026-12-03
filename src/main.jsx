@@ -113,6 +113,31 @@ const createPopupScrollableRows = () => {
   return { wrapper, rows, refresh };
 };
 
+// 개통 계정의 마커 내부 표시 전용: MAC 최초 등장 순서, 그룹 내 M → S.
+const getActivationMeterEntries = (uniqueMeters, list) => {
+  const firstRowById = new Map();
+  for (const row of list) {
+    const id = String(row.meter_id || "");
+    if (!firstRowById.has(id)) firstRowById.set(id, row);
+  }
+
+  const groups = new Map();
+  const rank = (row) => row?.ms_role === "M" ? 0 : row?.ms_role === "S" ? 1 : 2;
+  for (const id of uniqueMeters) {
+    const row = firstRowById.get(id) || {};
+    const mac = String(row.modem_mac ?? "").trim();
+    const key = mac.toUpperCase();
+    if (!groups.has(key)) groups.set(key, { label: mac || "모뎀MAC 미입력", entries: [] });
+    groups.get(key).entries.push({ id, row });
+  }
+
+  return Array.from(groups.values()).flatMap(({ label, entries }) =>
+    entries
+      .sort((a, b) => rank(a.row) - rank(b.row))
+      .map(({ id }, index) => ({ id, macHeading: index === 0 ? label : null }))
+  );
+};
+
 // ✅ 상태 옵션(필터용)
 const STATUS_OPTIONS = ["완료", "불가", "미방문"];
 
@@ -1343,6 +1368,7 @@ function AdminPage({ currentUser, onBack }) {
                   >
                     <option value={USER_ROLE.MODEM}>{USER_ROLE.MODEM}</option>
                     <option value={USER_ROLE.METER}>{USER_ROLE.METER}</option>
+                    <option value="개통">개통</option>
                   </select>
                 </label>
 
@@ -2299,6 +2325,8 @@ const fetchMetersStatusByIds = async (meterIds) => {
         inipju: r["인입주"] ?? "",                 // ✅ 추가: 엑셀 업로드 컬럼
         comm_type: r["통신방식"] || "",
         list_no: r["리스트번호"] || "",
+        modem_mac: String(r["모뎀MAC"] ?? "").trim(),
+        ms_role: String(r["M/S"] ?? "").trim().toUpperCase(),
         contract_type: r["계약종별"] || "",
         lat: r["lat"] ?? r["위도"] ?? null,
         lng: r["lng"] ?? r["경도"] ?? null,
@@ -3390,13 +3418,17 @@ const runSearch = () => {
           // 조회 실패 시에는 개인정보 표시를 제한하는 쪽으로 동작합니다.
           const { data: popupPrivacyRow, error: popupPrivacyError } = await supabase
             .from("users")
-            .select("info")
+            .select("info,worker_type")
             .eq("id", currentUser?.id || "")
             .maybeSingle();
           const popupPrivacyOn =
             !!popupPrivacyError ||
             !popupPrivacyRow ||
             String(popupPrivacyRow.info || "OFF").trim().toUpperCase() === "ON";
+          // 표시 방식만 분기하고 기존 역할별 권한/상태 처리에는 손대지 않습니다.
+          const isActivationPopup = String(
+            popupPrivacyError || !popupPrivacyRow ? currentUser?.worker_type ?? "" : popupPrivacyRow.worker_type ?? ""
+          ).trim() === "개통";
 
           const old = getActiveOverlay();
           if (old) old.setMap(null);
@@ -3443,7 +3475,7 @@ const runSearch = () => {
           });
           popupEl.appendChild(closeBtn);
 
-                    if (isMeterWorker) {
+                    if (isMeterWorker && !isActivationPopup) {
             const uniqueListNos = Array.from(
               new Set(
                 list
@@ -3560,14 +3592,26 @@ const runSearch = () => {
             popupEl.appendChild(meterScroll.wrapper);
             popupScrollLists.push(meterScroll);
 
-            uniqueMeters.forEach((id) => {
+            const meterEntries = isActivationPopup
+              ? getActivationMeterEntries(uniqueMeters, list)
+              : uniqueMeters.map((id) => ({ id, macHeading: null }));
+
+            meterEntries.forEach(({ id, macHeading }) => {
+              if (macHeading !== null) {
+                const heading = document.createElement("div");
+                heading.textContent = macHeading;
+                heading.style.cssText = "font-weight:800;padding:6px 0 2px;overflow-wrap:anywhere;";
+                meterScroll.rows.appendChild(heading);
+              }
               // 이 계기번호에 해당하는 행 하나 찾아서 통신방식/리스트번호 가져오기
               const row =
                 list.find((g) => String(g.meter_id || "") === id) || {};
 
               const type = getMeterType(id);
 
-              const listNo = row.list_no || "";
+              const listNo = isActivationPopup
+                ? (row.ms_role === "M" || row.ms_role === "S" ? row.ms_role : "-")
+                : row.list_no || "";
               const commType = row.comm_type || "";
 
               const div = document.createElement("div");
