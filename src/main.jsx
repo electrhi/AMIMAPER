@@ -3601,6 +3601,35 @@ const runSearch = () => {
                 const heading = document.createElement("div");
                 heading.textContent = macHeading;
                 heading.style.cssText = "font-weight:800;padding:6px 0 2px;overflow-wrap:anywhere;";
+                if (macHeading !== "모뎀MAC 미입력") {
+                  heading.style.cursor = "pointer";
+                  heading.style.userSelect = "none";
+                  heading.title = "클릭 시 모뎀MAC 복사";
+                  heading.addEventListener("click", async (e) => {
+                    e.stopPropagation();
+                    try {
+                      if (navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(macHeading);
+                      } else {
+                        const textarea = document.createElement("textarea");
+                        textarea.value = macHeading;
+                        textarea.style.position = "fixed";
+                        textarea.style.top = "-9999px";
+                        document.body.appendChild(textarea);
+                        try {
+                          textarea.focus();
+                          textarea.select();
+                          if (!document.execCommand("copy")) throw new Error("copy failed");
+                        } finally {
+                          document.body.removeChild(textarea);
+                        }
+                      }
+                    } catch (err) {
+                      debugWarn("[DEBUG][COPY] 모뎀MAC 복사 실패:", err);
+                      alert("복사에 실패했습니다. 다시 시도해주세요.");
+                    }
+                  });
+                }
                 meterScroll.rows.appendChild(heading);
               }
               // 이 계기번호에 해당하는 행 하나 찾아서 통신방식/리스트번호 가져오기
