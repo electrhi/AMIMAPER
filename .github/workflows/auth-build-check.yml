@@ -42,3 +42,33 @@ jobs:
           node security/browser-check.cjs
 
       - run: npm audit --audit-level=high
+
+  postgres-rpc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: amimaper_fixture
+        ports:
+          - 54329:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 54329
+      PGUSER: postgres
+      PGPASSWORD: fixture-only
+      PGDATABASE: amimaper_fixture
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Execute isolated SQL fixture
+        run: |
+          test "$PGHOST" = 127.0.0.1 && test "$PGDATABASE" = amimaper_fixture
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-check.sql
+          test "$(tail -n 1 security/work-rpc-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/work-rpc-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-assert.sql
