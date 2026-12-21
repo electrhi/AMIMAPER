@@ -19,9 +19,18 @@ export function createAuthMapProfile(client) {
  async function read(table){
   if(!["meters","custom_markers"].includes(table))throw Error("Unsupported table");
   const p=await profile();
-  const {data,error}=await client.from(table).select("*").eq("data_file",p.data_file);
-  if(error)throw error;
-  return data;
+  const rows=[];
+  const pageSize=500;
+  for(let offset=0;;offset+=pageSize){
+   let query=client.from(table).select("*").eq("data_file",p.data_file);
+   query=table==="meters"?query.order("meter_id").order("address"):query.order("id");
+   const {data,error}=await query.range(offset,offset+pageSize-1);
+   if(error)throw error;
+   if(!Array.isArray(data))throw Error("Invalid map response");
+   rows.push(...data);
+   if(data.length<pageSize)break;
+  }
+  return rows;
  }
  return {profile,download,read};
 }
