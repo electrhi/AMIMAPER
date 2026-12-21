@@ -54,7 +54,7 @@ jobs:
           POSTGRES_DB: amimaper_fixture
         ports:
           - 54329:5432
-        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+        options: --health-cmd "pg_isready -U postgres -d amimaper_fixture" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       PGHOST: 127.0.0.1
       PGPORT: 54329
@@ -72,3 +72,7 @@ jobs:
           test "$(tail -n 1 security/work-rpc-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/work-rpc-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-integrated-check.sql
+          test "$(tail -n 1 security/rls-storage-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/rls-storage-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-integrated-assert.sql
