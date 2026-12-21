@@ -70,3 +70,9 @@ export async function invokePreviewAdmin(body) {
   if (error || !data) throw new Error("Admin request failed");
   return data;
 }
+
+// Isolated work preview only; never return the legacy client.
+export function getWorkPreviewClient() {
+  if (import.meta.env.VITE_AMIMAPER_WORK_RPC_PREVIEW !== "true") throw new Error("Work preview disabled");
+  return authClient();
+}
