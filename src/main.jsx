@@ -1,3 +1,4 @@
+import {createWorkUiRouting} from "./work-ui-routing.js";
 import React, { useEffect, useState, useRef } from "react";
 import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
@@ -1791,6 +1792,22 @@ const noCoordRows = React.useMemo(() => {
     );
   };
 
+  // Legacy map remains isolated from the authenticated preview until read policies are integrated.
+  const mapWorkRouting = createWorkUiRouting({enabled:false,legacy:{
+    async saveStatus(file,rows) {
+      const {error}=await supabase.from("meters").upsert(rows,{onConflict:"data_file,meter_id,address"}).select("meter_id");
+      if(error)throw error;
+    },
+    async writeMarker(file,marker) {
+      const {error}=await supabase.from("custom_markers").upsert(marker).select("id");
+      if(error)throw error;
+    },
+    async deleteMarker(file,id) {
+      const {error}=await supabase.from("custom_markers").delete().eq("data_file",file).eq("id",id);
+      if(error)throw error;
+    }
+  }});
+
   const upsertCustomMarkerToDB = async (m) => {
     const dataFile = currentUser?.data_file;
     if (!dataFile || !m?.id) return;
@@ -1805,25 +1822,14 @@ const noCoordRows = React.useMemo(() => {
       updated_at: new Date().toISOString(),
     };
 
-    const { error } = await supabase
-      .from("custom_markers")
-      .upsert(payload)
-      .select("id");
-
-    if (error) throw error;
+    await mapWorkRouting.writeMarker(dataFile, payload);
   };
 
   const deleteCustomMarkerFromDB = async (id) => {
     const dataFile = currentUser?.data_file;
     if (!dataFile || !id) return;
 
-    const { error } = await supabase
-      .from("custom_markers")
-      .delete()
-      .eq("data_file", dataFile)
-      .eq("id", id);
-
-    if (error) throw error;
+    await mapWorkRouting.deleteMarker(dataFile, id);
   };
 
 
@@ -4313,12 +4319,7 @@ useEffect(() => {
         updated_at: new Date().toISOString(),
       };
 
-      const { error } = await supabase
-        .from("meters")
-        .upsert([payload], { onConflict: "data_file,meter_id,address" })
-        .select("meter_id");
-
-      if (error) throw error;
+      await mapWorkRouting.saveStatus(currentUser.data_file, [payload], newStatus, true);
 
       // ✅ 화면 즉시 반영
       setData((prev) =>
@@ -4365,12 +4366,7 @@ useEffect(() => {
         };
       });
 
-      const { error: upsertError } = await supabase
-  .from("meters")
-  .upsert(payload, { onConflict: "data_file,meter_id,address" })
-  .select("meter_id"); // ✅ 응답 최소화
-
-if (upsertError) throw upsertError;
+      await mapWorkRouting.saveStatus(assignedFile, payload, newStatus, false);
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
       // 위 meters UPSERT가 완료되면 관리자 위치 조회에도 자동 반영되므로
