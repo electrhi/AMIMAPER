@@ -38,6 +38,15 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.amimaper_publish_inventory(text,jsonb) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.amimaper_publish_inventory(text,jsonb) TO service_role;
+CREATE FUNCTION public.amimaper_invalidate_inventory(p_file text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ IF p_file IS NULL OR btrim(p_file)='' THEN RAISE EXCEPTION 'Invalid file'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
+ DELETE FROM amimaper_private.meter_inventory WHERE data_file=p_file;
+END $$;
+REVOKE ALL ON FUNCTION public.amimaper_invalidate_inventory(text) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.amimaper_invalidate_inventory(text) TO service_role;
 CREATE FUNCTION public.amimaper_save_status(p_file text,p_rows jsonb,p_status text,p_no_coord boolean)
 RETURNS TABLE(meter_id text) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 #variable_conflict use_column
