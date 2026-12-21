@@ -49,21 +49,12 @@ REVOKE ALL ON public.meters,public.custom_markers,public.excel_files FROM PUBLIC
 GRANT SELECT ON public.meters,public.custom_markers,public.excel_files TO authenticated;
 -- Direct meter writes limited to existing status fields; INSERT/UPSERT must
 -- move to a validated RPC with meter membership and role/status checks.
-GRANT UPDATE(status,user_id,updated_at) ON public.meters TO authenticated;
+-- RPC-only writes: direct UPDATE would bypass status and inventory checks.
 CREATE POLICY amimaper_meters_read ON public.meters FOR SELECT TO authenticated
  USING (data_file=(SELECT amimaper_private.assigned_file()) OR (SELECT amimaper_private.is_admin()));
-CREATE POLICY amimaper_meters_update ON public.meters FOR UPDATE TO authenticated
- USING (data_file=(SELECT amimaper_private.assigned_file()))
- WITH CHECK (data_file=(SELECT amimaper_private.assigned_file()) AND user_id=(SELECT amimaper_private.actor_id()));
-GRANT INSERT,UPDATE,DELETE ON public.custom_markers TO authenticated;
+
+-- RPC-only marker writes.
 CREATE POLICY amimaper_markers_read ON public.custom_markers FOR SELECT TO authenticated
- USING (data_file=(SELECT amimaper_private.assigned_file()));
-CREATE POLICY amimaper_markers_insert ON public.custom_markers FOR INSERT TO authenticated
- WITH CHECK (data_file=(SELECT amimaper_private.assigned_file()) AND created_by=(SELECT amimaper_private.actor_id()));
-CREATE POLICY amimaper_markers_update ON public.custom_markers FOR UPDATE TO authenticated
- USING (data_file=(SELECT amimaper_private.assigned_file()))
- WITH CHECK (data_file=(SELECT amimaper_private.assigned_file()) AND created_by=(SELECT amimaper_private.actor_id()));
-CREATE POLICY amimaper_markers_delete ON public.custom_markers FOR DELETE TO authenticated
  USING (data_file=(SELECT amimaper_private.assigned_file()));
 CREATE POLICY amimaper_excel_metadata_read ON public.excel_files FOR SELECT TO authenticated
  USING ((SELECT amimaper_private.is_admin()));
