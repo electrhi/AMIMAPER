@@ -5,7 +5,7 @@ const url = process.env.AMIMAPER_TEST_URL;
 const adminKey = process.env.AMIMAPER_TEST_SERVICE_KEY;
 const publicKey = process.env.AMIMAPER_TEST_PUBLIC_KEY;
 if (process.env.AMIMAPER_ALLOW_AUTH_TEST !== 'YES' || !url || !adminKey || !publicKey || adminKey === publicKey) throw new Error('Explicit test approval and distinct keys required');
-if (new URL(url).origin !== 'https://ijuxerhjqmrpjwgsfuqk.supabase.co') throw new Error('Unexpected project');
+if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname)) throw new Error('Only isolated local Supabase is allowed');
 const options = { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } };
 const admin = createClient(url, adminKey, options);
 const client = createClient(url, publicKey, options);
