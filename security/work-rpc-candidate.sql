@@ -1,6 +1,5 @@
 -- REVIEW ONLY. Requires auth profile lifecycle, secured users and RLS cutover.
--- Existing meter rows only: trusted Excel membership import is required before
--- supporting legacy first-write inserts. Never trust browser Excel membership.
+-- Trusted inventory must be published by a server-only importer after file validation.
 BEGIN;
 DO $$ BEGIN
  IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN
@@ -19,13 +18,36 @@ BEGIN
  RETURN a;
 END $$;
 REVOKE ALL ON FUNCTION amimaper_private.work_actor(text) FROM PUBLIC,anon,authenticated;
+CREATE TABLE amimaper_private.meter_inventory (
+ data_file text NOT NULL, meter_id text NOT NULL, address text NOT NULL,
+ no_coord boolean NOT NULL, PRIMARY KEY(data_file,meter_id,address)
+);
+ALTER TABLE amimaper_private.meter_inventory ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.meter_inventory FROM PUBLIC,anon,authenticated;
+CREATE FUNCTION public.amimaper_publish_inventory(p_file text,p_rows jsonb)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ IF p_file IS NULL OR btrim(p_file)='' OR jsonb_typeof(p_rows) IS DISTINCT FROM 'array' THEN RAISE EXCEPTION 'Invalid inventory'; END IF;
+ IF jsonb_array_length(p_rows) NOT BETWEEN 1 AND 500000 THEN RAISE EXCEPTION 'Invalid inventory size'; END IF;
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
+ DELETE FROM amimaper_private.meter_inventory WHERE data_file=p_file;
+ INSERT INTO amimaper_private.meter_inventory(data_file,meter_id,address,no_coord)
+ SELECT p_file,x.meter_id,x.address,x.no_coord FROM jsonb_to_recordset(p_rows) AS x(meter_id text,address text,no_coord boolean)
+ WHERE x.meter_id<>'' AND x.address IS NOT NULL AND x.no_coord IS NOT NULL;
+ IF (SELECT count(*) FROM amimaper_private.meter_inventory WHERE data_file=p_file)<>jsonb_array_length(p_rows) THEN RAISE EXCEPTION 'Invalid inventory row'; END IF;
+END $$;
+REVOKE ALL ON FUNCTION public.amimaper_publish_inventory(text,jsonb) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.amimaper_publish_inventory(text,jsonb) TO service_role;
 CREATE FUNCTION public.amimaper_save_status(p_file text,p_rows jsonb,p_status text,p_no_coord boolean)
 RETURNS TABLE(meter_id text) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
-DECLARE a public.users; r record; n integer; is_meter boolean;
+#variable_conflict use_column
+DECLARE a public.users; r record; is_meter boolean; trusted_no_coord boolean;
 BEGIN
  IF p_file IS NULL OR p_no_coord IS NULL THEN RAISE EXCEPTION 'Invalid input'; END IF;
  a:=amimaper_private.work_actor(p_file);
+ IF a.worker_type IS NULL OR a.worker_type NOT IN ('계기작업자','모뎀작업자','관리자','개통') THEN RAISE EXCEPTION 'Unknown role' USING ERRCODE='42501'; END IF;
  is_meter:=a.worker_type IS NOT DISTINCT FROM '계기작업자';
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
  IF p_status IS NULL OR NOT (p_status IN ('불가','미방문') OR
  (p_status='완료' AND (NOT is_meter OR p_no_coord)) OR
  (p_status='교체' AND is_meter AND NOT p_no_coord)) THEN RAISE EXCEPTION 'Forbidden status' USING ERRCODE='42501'; END IF;
@@ -39,13 +61,12 @@ BEGIN
  ELSE
  IF r.lat IS NULL OR r.lng IS NULL OR NOT (r.lat BETWEEN -90 AND 90 AND r.lng BETWEEN -180 AND 180) THEN RAISE EXCEPTION 'Invalid coordinates'; END IF;
  END IF;
- -- No-coordinate eligibility cannot be proven from mutable status rows.
- -- Fail closed until trusted Excel inventory stores original coordinate eligibility.
- IF p_no_coord THEN RAISE EXCEPTION 'Trusted no-coordinate inventory required'; END IF;
- UPDATE public.meters m SET status=p_status,user_id=a.id,lat=r.lat,lng=r.lng,updated_at=now()
- WHERE m.data_file=a.data_file AND m.meter_id=r.meter_id AND m.address=r.address;
- GET DIAGNOSTICS n=ROW_COUNT;
- IF n<>1 THEN RAISE EXCEPTION 'Meter membership not verified' USING ERRCODE='42501'; END IF;
+ SELECT i.no_coord INTO trusted_no_coord FROM amimaper_private.meter_inventory i
+ WHERE i.data_file=a.data_file AND i.meter_id=r.meter_id AND i.address=r.address;
+ IF NOT FOUND OR trusted_no_coord IS DISTINCT FROM p_no_coord THEN RAISE EXCEPTION 'Inventory mismatch' USING ERRCODE='42501'; END IF;
+ INSERT INTO public.meters AS m(data_file,meter_id,address,status,user_id,lat,lng,updated_at)
+ VALUES(a.data_file,r.meter_id,r.address,p_status,a.id,r.lat,r.lng,now())
+ ON CONFLICT(data_file,meter_id,address) DO UPDATE SET status=excluded.status,user_id=excluded.user_id,lat=excluded.lat,lng=excluded.lng,updated_at=excluded.updated_at;
  RETURN QUERY SELECT r.meter_id;
  END LOOP;
 END $$;
