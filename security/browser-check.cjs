@@ -19,6 +19,9 @@ const assert = require("node:assert/strict");
    if(u.pathname==="/auth/v1/token"){tokens++;return reject?reply(400,{code:400,error_code:"invalid_credentials",msg:"Invalid login credentials"}):reply(200,{access_token:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user});}
    if(u.pathname==="/auth/v1/user") return reply(200,user);
    if(u.pathname==="/auth/v1/logout"){logout++;return reply(200,{});}
+   if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile")return reply(200,[{id:"fixture",data_file:"assigned.xlsx",worker_type:"모뎀작업자"}]);
+   if(u.pathname==="/rest/v1/meters" && route.request().method()==="GET"){assert.equal(u.searchParams.get("data_file"),"eq.assigned.xlsx");return reply(200,[{meter_id:"001"}]);}
+   if(u.pathname==="/storage/v1/object/authenticated/excels/assigned.xlsx" || u.pathname==="/storage/v1/object/excels/assigned.xlsx")return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:"fixture"});
    if(u.pathname.startsWith("/rest/v1/rpc/")){rpcCalls.push({name:u.pathname.split("/").pop(),body:route.request().postDataJSON()});return denyRpc?reply(403,{code:"42501",message:"Denied"}):reply(200,[]);}
    if(u.pathname.startsWith("/rest/v1/") && ["POST","PATCH","DELETE"].includes(route.request().method()))directWrites++;
    if(u.pathname==="/rest/v1/users"){legacy++;return reply(406,{code:"PGRST116",message:"No rows"});}
@@ -62,6 +65,14 @@ const assert = require("node:assert/strict");
     await panel.getByRole("button",{name:"테스트 상태 저장"}).click();
     await panel.getByText("RPC 처리 실패 (기존 DB 요청으로 전환하지 않음)",{exact:true}).waitFor();
     assert.equal(directWrites,0);assert.equal(rpcCalls.length,6);
+    await panel.getByRole("button",{name:"할당 프로필 확인"}).click();
+    await panel.getByText("프로필 확인 완료",{exact:true}).waitFor();
+    assert.equal(await panel.getByLabel("파일",{exact:true}).inputValue(),"assigned.xlsx");
+    await panel.getByRole("button",{name:"할당 계기 조회"}).click();
+    await panel.getByText("계기 조회 완료: 1",{exact:true}).waitFor();
+    await panel.getByRole("button",{name:"할당 엑셀 확인"}).click();
+    await panel.getByText("엑셀 다운로드 확인: 7 bytes",{exact:true}).waitFor();
+    console.log("PASS browser authenticated assigned reads");
     console.log("PASS browser work RPC buttons and no fallback");
    }
    await page.reload();
