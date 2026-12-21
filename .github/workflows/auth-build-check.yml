@@ -31,6 +31,7 @@ jobs:
       - run: node --experimental-default-type=module security/excel-cache-check.mjs
       - run: node security/inventory-import.cjs
       - run: node security/inventory-sync-check.cjs
+      - run: node security/inventory-performance-check.cjs
       - run: node security/storage-event-check.cjs
       - run: node --experimental-default-type=module security/address-transform-check.mjs
       - run: node --experimental-default-type=module security/work-rpc-check.mjs
@@ -82,3 +83,4 @@ jobs:
           test "$(tail -n 1 security/storage-invalidation-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-invalidation-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/storage-invalidation-check.sql
+          python3 security/postgres-concurrency-check.py
