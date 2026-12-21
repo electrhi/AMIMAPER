@@ -1,0 +1,31 @@
+name: Auth build compatibility
+on:
+  push:
+    branches: [security/hardening-20261221]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        preview: ["false", "true"]
+    env:
+      VITE_SUPABASE_URL: http://127.0.0.1:54321
+      VITE_SUPABASE_KEY: dummy-public-build-key
+      VITE_KAKAO_JAVASCRIPT_KEY: dummy-build-key
+      VITE_AMIMAPER_AUTH_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: node --check src/auth-session.js && node --check security/auth-smoke.mjs
+      - run: npm run build
+      - run: test -s dist/index.html
