@@ -2,6 +2,9 @@ import React, { useEffect, useState, useRef } from "react";
 import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import AuthPreviewPanel from "./auth-preview-panel.jsx";
+import { signInPreview, restorePreviewSession } from "./auth-session.js";
+const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_KEY;
@@ -1533,6 +1536,7 @@ function App() {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [loggedIn, setLoggedIn] = useState(false);
+  const [previewUser, setPreviewUser] = useState(null);
   const [screen, setScreen] = useState("map");
   const [data, setData] = useState([]);
   const [map, setMap] = useState(null);
@@ -2133,6 +2137,14 @@ const fetchMetersStatusByIds = async (meterIds) => {
   /** 🔐 수동 로그인 처리 **/
   const handleLogin = async (e) => {
     e.preventDefault();
+    if (AUTH_PREVIEW) {
+      try {
+        await signInPreview(user.trim(), password);
+        setPreviewUser(await restorePreviewSession());
+      } catch { alert("신규 인증 테스트 로그인 실패"); }
+      finally { setPassword(""); }
+      return;
+    }
     debugLog("[DEBUG][LOGIN] 로그인 시도");
 
     const { data: users, error } = await supabase
@@ -2242,6 +2254,11 @@ const fetchMetersStatusByIds = async (meterIds) => {
   /** 🔐 앱 시작 시 자동 로그인 시도 **/
   useEffect(() => {
     const autoLogin = async () => {
+      if (AUTH_PREVIEW) {
+        try { setPreviewUser(await restorePreviewSession()); }
+        catch { setPreviewUser(null); }
+        return;
+      }
       if (loggedIn) {
         debugLog("[DEBUG][AUTH] 이미 로그인 상태 — 자동 로그인 스킵");
         return;
@@ -4642,6 +4659,8 @@ useEffect(() => {
     );
   }
 
+  if (AUTH_PREVIEW && previewUser) return <AuthPreviewPanel onExit={() => setPreviewUser(null)} />;
+
   /** 로그인 UI **/
   if (!loggedIn)
     return (
@@ -4686,7 +4705,7 @@ useEffect(() => {
                 color: "#777",
               }}
             >
-              아이디와 비밀번호를 입력해주세요
+              {AUTH_PREVIEW ? "신규 인증 테스트: 이메일과 비밀번호를 입력해주세요" : "아이디와 비밀번호를 입력해주세요"}
             </div>
           </div>
 
