@@ -1,5 +1,6 @@
 import React,{useState} from "react";
 import {getWorkPreviewClient} from "./auth-session.js";
+import {createAuthMapProfile} from "./auth-map-profile.js";
 import {createWorkUiRouting} from "./work-ui-routing.js";
 export default function WorkPreviewPanel(){
  const [busy,setBusy]=useState(false),[message,setMessage]=useState("");
@@ -9,7 +10,12 @@ export default function WorkPreviewPanel(){
   if(busy)return;
   setBusy(true);setMessage("");
   try{
-   const api=createWorkUiRouting({enabled:true,client:getWorkPreviewClient()});
+   const client=getWorkPreviewClient();
+   const api=createWorkUiRouting({enabled:true,client});
+   const reads=createAuthMapProfile(client);
+   if(action==="profile"){const p=await reads.profile();setFile(p.data_file);setMessage("프로필 확인 완료");return;}
+   if(action==="read"){const rows=await reads.read("meters");setMessage("계기 조회 완료: "+rows.length);return;}
+   if(action==="download"){const blob=await reads.download();setMessage("엑셀 다운로드 확인: "+blob.size+" bytes");return;}
    if(action==="status")await api.saveStatus(file,[{meter_id:meter,address,lat:noCoord?null:Number(lat),lng:noCoord?null:Number(lng)}],status,noCoord);
    if(action==="write")await api.writeMarker(file,{id,lat:Number(lat),lng:Number(lng),text:memo});
    if(action==="delete")await api.deleteMarker(file,id);
@@ -19,6 +25,7 @@ export default function WorkPreviewPanel(){
   finally{setBusy(false);}
  }
  return <fieldset disabled={busy}><legend>격리 업무 RPC 테스트</legend>
+ <button onClick={()=>run("profile")}>할당 프로필 확인</button><button onClick={()=>run("read")}>할당 계기 조회</button><button onClick={()=>run("download")}>할당 엑셀 확인</button>
  <label>파일<input value={file} onChange={e=>setFile(e.target.value)}/></label>
  <label>계기번호<input value={meter} onChange={e=>setMeter(e.target.value)}/></label>
  <label>주소<input value={address} onChange={e=>setAddress(e.target.value)}/></label>
