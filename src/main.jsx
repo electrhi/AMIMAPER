@@ -2133,7 +2133,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
   /** 🔐 수동 로그인 처리 **/
   const handleLogin = async (e) => {
     e.preventDefault();
-    debugLog("[DEBUG][LOGIN] 로그인 시도:", user);
+    debugLog("[DEBUG][LOGIN] 로그인 시도");
 
     const { data: users, error } = await supabase
       .from("users")
@@ -2147,7 +2147,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
 
     if (users && users.length > 0 && users[0].password === password) {
       const userData = users[0];
-      debugLog("[DEBUG][LOGIN] ✅ 로그인 성공:", userData);
+      debugLog("[DEBUG][LOGIN] ✅ 로그인 성공");
 
       // ✅ 로컬에 user id 저장 → 다음 접속 시 자동 로그인에 사용
       try {
@@ -2285,7 +2285,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
       }
 
       const userData = users[0];
-      debugLog("[DEBUG][AUTH] ✅ 자동 로그인 사용자 데이터:", userData);
+      debugLog("[DEBUG][AUTH] ✅ 자동 로그인 성공");
 
       setCurrentUser(userData);
       await loadData(userData.data_file);
