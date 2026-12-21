@@ -1802,6 +1802,50 @@ const noCoordRows = React.useMemo(() => {
       const {error}=await supabase.from("custom_markers").upsert(marker).select("id");
       if(error)throw error;
     },
+    async adminLocations() {
+  // 1) users 테이블에서 worker_type 이 입력된 일반사용자만 추림
+  const { data: userRows, error: userError } = await supabase
+    .from("users")
+    .select("id,data_file,worker_type");
+
+  if (userError) {
+    debugError("[ERROR][OTHERS] users:", userError.message);
+    return null;
+  }
+
+  const workerTypeByUser = new Map();
+  const allowedUserIds = new Set(
+    (userRows || [])
+      .filter((u) => {
+        const workerType = String(u?.worker_type ?? "").trim();
+        if (!workerType || workerType.toUpperCase() === "NULL") return false;
+        return workerType !== USER_ROLE.ADMIN;
+      })
+      .map((u) => {
+        const uid = String(u.id);
+        workerTypeByUser.set(uid, String(u?.worker_type ?? "").trim());
+        return uid;
+      })
+  );
+
+  debugLog("[DEBUG][OTHERS] worker_type users:", allowedUserIds.size);
+
+  // 2) 마지막 위치 조회
+  const { data: rows, error } = await supabase
+    .from("user_last_locations")
+    .select("user_id,data_file,address,lat,lng,status,updated_at")
+    .not("user_id", "is", null)
+    .order("updated_at", { ascending: false })
+    .limit(5000);
+
+  if (error) {
+    debugError("[ERROR][OTHERS] user_last_locations:", error.message);
+    return null;
+  }
+
+
+      return {rows,allowedUserIds,workerTypeByUser};
+    },
     async deleteMarker(file,id) {
       const {error}=await supabase.from("custom_markers").delete().eq("data_file",file).eq("id",id);
       if(error)throw error;
@@ -4423,45 +4467,9 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
   otherUserOverlays.current.forEach((ov) => ov.setMap(null));
   otherUserOverlays.current = [];
 
-  // 1) users 테이블에서 worker_type 이 입력된 일반사용자만 추림
-  const { data: userRows, error: userError } = await supabase
-    .from("users")
-    .select("id,data_file,worker_type");
-
-  if (userError) {
-    debugError("[ERROR][OTHERS] users:", userError.message);
-    return;
-  }
-
-  const workerTypeByUser = new Map();
-  const allowedUserIds = new Set(
-    (userRows || [])
-      .filter((u) => {
-        const workerType = String(u?.worker_type ?? "").trim();
-        if (!workerType || workerType.toUpperCase() === "NULL") return false;
-        return workerType !== USER_ROLE.ADMIN;
-      })
-      .map((u) => {
-        const uid = String(u.id);
-        workerTypeByUser.set(uid, String(u?.worker_type ?? "").trim());
-        return uid;
-      })
-  );
-
-  debugLog("[DEBUG][OTHERS] worker_type users:", allowedUserIds.size);
-
-  // 2) 마지막 위치 조회
-  const { data: rows, error } = await supabase
-    .from("user_last_locations")
-    .select("user_id,data_file,address,lat,lng,status,updated_at")
-    .not("user_id", "is", null)
-    .order("updated_at", { ascending: false })
-    .limit(5000);
-
-  if (error) {
-    debugError("[ERROR][OTHERS] user_last_locations:", error.message);
-    return;
-  }
+  const locationResult = await mapWorkRouting.adminLocations();
+  if (!locationResult) return;
+  const {rows,allowedUserIds,workerTypeByUser}=locationResult;
 
   debugLog("[DEBUG][OTHERS] fetched rows:", rows?.length || 0);
 
