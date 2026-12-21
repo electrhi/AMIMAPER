@@ -3,9 +3,14 @@ import { createClient } from "@supabase/supabase-js";
 // Deliberately not imported by the production application yet.
 // This client must not be used for business data until RLS is ready.
 let client;
+export const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 function authClient() {
-  if (import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW !== "true") {
+  if (!AUTH_PREVIEW) {
     throw new Error("Auth preview is disabled");
+  }
+  const url = new URL(import.meta.env.VITE_SUPABASE_URL);
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+    throw new Error("Auth preview requires an isolated local Supabase instance");
   }
   if (!client) {
     client = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_KEY, {
