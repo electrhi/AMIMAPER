@@ -32,6 +32,7 @@ jobs:
       - run: node security/inventory-import.cjs
       - run: node security/inventory-sync-check.cjs
       - run: node security/storage-event-check.cjs
+      - run: node --experimental-default-type=module security/address-transform-check.mjs
       - run: node --experimental-default-type=module security/work-rpc-check.mjs
       - run: npm run build
       - run: test -s dist/index.html
@@ -78,3 +79,6 @@ jobs:
           test "$(tail -n 1 security/rls-storage-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/rls-storage-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-integrated-assert.sql
+          test "$(tail -n 1 security/storage-invalidation-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-invalidation-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/storage-invalidation-check.sql
