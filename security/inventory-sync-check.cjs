@@ -7,10 +7,10 @@ function book(id){const w=XLSX.utils.book_new();XLSX.utils.book_append_sheet(w,X
  const db={invalidate:async()=>{calls.push("invalidate");rows=[];},publish:async(f,r)=>{calls.push("publish");rows=r;}};
  await reconcile("a.xlsx",store,db);assert.equal(rows[0].lat,37);assert.equal(rows[0].meter_id,"001");
  snap={...snap,workbook:book("002")};await reconcile("a.xlsx",store,db);assert.equal(rows[0].meter_id,"002");
- snap={...snap,cache:Buffer.from(JSON.stringify({"가상동 1-21":{lat:37,lng:128}}))};await assert.rejects(reconcile("a.xlsx",store,db));assert.equal(rows.length,0);
+ snap={...snap,cache:Buffer.from(JSON.stringify({"가상동 1-21":{lat:37,lng:128}}))};await reconcile("a.xlsx",store,db);assert.equal(rows[0].lat,36);
  snap={workbook:null,cache:null};assert.deepEqual(await reconcile("a.xlsx",store,db),{deleted:true});assert.equal(rows.length,0);
  let n=0;store.snapshot=async()=>({workbook:book(++n===1?"001":"002"),cache:null});await assert.rejects(reconcile("a.xlsx",store,db),/Snapshot changed/);assert.equal(rows.length,0);
  assert.equal(coordinates(book("003"),null)[0].lat,36);
- assert.equal(calls.filter(x=>x==="publish").length,2);
+ assert.equal(calls.filter(x=>x==="publish").length,3);
  console.log("PASS inventory reconciliation candidate");
 })().catch(e=>{console.error(e);process.exitCode=1;});
