@@ -1,0 +1,57 @@
+import { createClient } from "@supabase/supabase-js";
+
+// Deliberately not imported by the production application yet.
+// This client must not be used for business data until RLS is ready.
+let client;
+function authClient() {
+  if (import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW !== "true") {
+    throw new Error("Auth preview is disabled");
+  }
+  if (!client) {
+    client = createClient(import.meta.env.VITE_SUPABASE_URL, import.meta.env.VITE_SUPABASE_KEY, {
+      auth: {
+        storageKey: "amimaper-auth-preview-v1",
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false
+      }
+    });
+  }
+  return client;
+}
+
+export async function signInPreview(email, password) {
+  const { data, error } = await authClient().auth.signInWithPassword({ email, password });
+  if (error || !data.session) throw new Error("Auth login failed");
+  return { id: data.user.id };
+}
+
+export async function restorePreviewSession() {
+  const auth = authClient().auth;
+  const { data, error } = await auth.getSession();
+  if (error) throw new Error("Session restore failed");
+  if (!data.session) return null;
+  const verified = await auth.getUser();
+  if (verified.error || !verified.data.user) throw new Error("Session verification failed");
+  return { id: verified.data.user.id };
+}
+
+export async function refreshPreviewSession() {
+  const { data, error } = await authClient().auth.refreshSession();
+  if (error || !data.session) throw new Error("Session refresh failed");
+  return { id: data.user.id };
+}
+
+export async function signOutPreview() {
+  const { error } = await authClient().auth.signOut({ scope: "local" });
+  if (error) throw new Error("Sign out failed");
+}
+
+export function subscribePreviewSession(callback) {
+  const { data } = authClient().auth.onAuthStateChange((event, session) => {
+    // Notification only. Consumers must verify identity via restorePreviewSession
+    // outside this callback before granting access.
+    callback(event, session ? { id: session.user.id } : null);
+  });
+  return () => data.subscription.unsubscribe();
+}
