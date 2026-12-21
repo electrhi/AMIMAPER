@@ -5,7 +5,8 @@ const assert = require("node:assert/strict");
  const browser = await chromium.launch({headless:true});
  try {
   const context = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
-  let tokens=0, legacy=0, logout=0, reject=true;
+  let tokens=0, legacy=0, logout=0, reject=true, denyRpc=false, directWrites=0;
+  const rpcCalls=[];
   const user={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"preview@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
   const jwt=["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:user.id,exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
   await context.route("**/*",async route=>{
@@ -18,6 +19,8 @@ const assert = require("node:assert/strict");
    if(u.pathname==="/auth/v1/token"){tokens++;return reject?reply(400,{code:400,error_code:"invalid_credentials",msg:"Invalid login credentials"}):reply(200,{access_token:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user});}
    if(u.pathname==="/auth/v1/user") return reply(200,user);
    if(u.pathname==="/auth/v1/logout"){logout++;return reply(200,{});}
+   if(u.pathname.startsWith("/rest/v1/rpc/")){rpcCalls.push({name:u.pathname.split("/").pop(),body:route.request().postDataJSON()});return denyRpc?reply(403,{code:"42501",message:"Denied"}):reply(200,[]);}
+   if(u.pathname.startsWith("/rest/v1/") && ["POST","PATCH","DELETE"].includes(route.request().method()))directWrites++;
    if(u.pathname==="/rest/v1/users"){legacy++;return reply(406,{code:"PGRST116",message:"No rows"});}
    return reply(200,[]);
   });
@@ -42,13 +45,32 @@ const assert = require("node:assert/strict");
    await page.getByPlaceholder("비밀번호를 입력하세요").fill("synthetic-password");
    await login.click();
    await page.getByText("인증 확인 완료. 업무 데이터 접근은 차단되어 있습니다.").waitFor();
+   if(process.env.VITE_AMIMAPER_WORK_RPC_PREVIEW==="true"){
+    const panel=page.getByRole("group",{name:"격리 업무 RPC 테스트"});
+    await panel.waitFor();
+    for(const name of ["테스트 상태 저장","테스트 마커 저장","테스트 마커 삭제","테스트 위치 조회"]){
+     await panel.getByRole("button",{name,exact:true}).click();
+     await panel.getByText("RPC 처리 완료",{exact:true}).waitFor();
+    }
+    assert.deepEqual(rpcCalls.map(c=>c.name),["amimaper_save_status","amimaper_marker_write","amimaper_marker_delete","amimaper_admin_locations"]);
+    assert.equal(rpcCalls[0].body.p_rows[0].lat,36);
+    await panel.getByLabel("미좌표").check();
+    await panel.getByRole("button",{name:"테스트 상태 저장"}).click();
+    await panel.getByText("RPC 처리 완료",{exact:true}).waitFor();
+    assert.equal(rpcCalls[4].body.p_no_coord,true);assert.equal(rpcCalls[4].body.p_rows[0].lat,null);
+    denyRpc=true;
+    await panel.getByRole("button",{name:"테스트 상태 저장"}).click();
+    await panel.getByText("RPC 처리 실패 (기존 DB 요청으로 전환하지 않음)",{exact:true}).waitFor();
+    assert.equal(directWrites,0);assert.equal(rpcCalls.length,6);
+    console.log("PASS browser work RPC buttons and no fallback");
+   }
    await page.reload();
    await page.getByText("인증 확인 완료. 업무 데이터 접근은 차단되어 있습니다.").waitFor();
    await page.getByRole("button",{name:"로그아웃",exact:true}).click();
    await login.waitFor();assert.equal(logout,1);
    await page.reload();await login.waitFor();assert.equal(legacy,0);
   }else{
-   await page.waitForTimeout(700);assert(legacy>0);assert.equal(tokens,0);assert(await login.isVisible());
+   await page.waitForTimeout(700);assert(legacy>0);assert.equal(tokens,0);assert.equal(rpcCalls.length,0);assert.equal(await page.getByText('격리 업무 RPC 테스트',{exact:true}).count(),0);assert(await login.isVisible());
   }
   assert.deepEqual(errors,[]);
   console.log("PASS browser mode="+preview);
