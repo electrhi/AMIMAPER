@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
-import { signInPreview, restorePreviewSession } from "./auth-session.js";
+import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview } from "./auth-session.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -1537,6 +1537,15 @@ function App() {
   const [password, setPassword] = useState("");
   const [loggedIn, setLoggedIn] = useState(false);
   const [previewUser, setPreviewUser] = useState(null);
+  const previewBusyRef = useRef(false);
+  useEffect(() => {
+    if (!AUTH_PREVIEW) return;
+    try {
+      return subscribePreviewSession((event, session) => {
+        if (event === "SIGNED_OUT" || !session) setPreviewUser(null);
+      });
+    } catch { setPreviewUser(null); }
+  }, []);
   const [screen, setScreen] = useState("map");
   const [data, setData] = useState([]);
   const [map, setMap] = useState(null);
@@ -2138,11 +2147,17 @@ const fetchMetersStatusByIds = async (meterIds) => {
   const handleLogin = async (e) => {
     e.preventDefault();
     if (AUTH_PREVIEW) {
+      if (previewBusyRef.current) return;
+      previewBusyRef.current = true;
       try {
         await signInPreview(user.trim(), password);
         setPreviewUser(await restorePreviewSession());
-      } catch { alert("신규 인증 테스트 로그인 실패"); }
-      finally { setPassword(""); }
+      } catch {
+        setPreviewUser(null);
+        try { await signOutPreview(); } catch {}
+        alert("신규 인증 테스트 로그인 실패");
+      }
+      finally { setPassword(""); previewBusyRef.current = false; }
       return;
     }
     debugLog("[DEBUG][LOGIN] 로그인 시도");
