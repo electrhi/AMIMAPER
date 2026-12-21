@@ -48,6 +48,31 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.amimaper_invalidate_inventory(text) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.amimaper_invalidate_inventory(text) TO service_role;
+-- Versioned worker API. Every event starts a new generation; old workers cannot publish.
+CREATE TABLE amimaper_private.inventory_generation(data_file text PRIMARY KEY,generation bigint NOT NULL);
+ALTER TABLE amimaper_private.inventory_generation ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.inventory_generation FROM PUBLIC,anon,authenticated;
+CREATE FUNCTION public.amimaper_begin_inventory(p_file text) RETURNS bigint
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE g bigint;
+BEGIN
+ PERFORM public.amimaper_invalidate_inventory(p_file);
+ INSERT INTO amimaper_private.inventory_generation AS t VALUES(p_file,1)
+ ON CONFLICT(data_file) DO UPDATE SET generation=t.generation+1 RETURNING generation INTO g;
+ RETURN g;
+END $$;
+CREATE FUNCTION public.amimaper_publish_generation(p_file text,p_generation bigint,p_rows jsonb) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
+ IF p_generation IS NULL OR NOT EXISTS(SELECT 1 FROM amimaper_private.inventory_generation WHERE data_file=p_file AND generation=p_generation) THEN
+ RAISE EXCEPTION 'Stale generation' USING ERRCODE='42501'; END IF;
+ PERFORM public.amimaper_publish_inventory(p_file,p_rows);
+END $$;
+REVOKE ALL ON FUNCTION public.amimaper_begin_inventory(text),public.amimaper_publish_generation(text,bigint,jsonb) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.amimaper_begin_inventory(text),public.amimaper_publish_generation(text,bigint,jsonb) TO service_role;
+-- Legacy publication functions are internal only after versioned cutover.
+REVOKE EXECUTE ON FUNCTION public.amimaper_publish_inventory(text,jsonb),public.amimaper_invalidate_inventory(text) FROM service_role;
 CREATE FUNCTION public.amimaper_save_status(p_file text,p_rows jsonb,p_status text,p_no_coord boolean)
 RETURNS TABLE(meter_id text) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 #variable_conflict use_column
