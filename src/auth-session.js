@@ -55,3 +55,13 @@ export function subscribePreviewSession(callback) {
   });
   return () => data.subscription.unsubscribe();
 }
+
+export async function invokePreviewAdmin(body) {
+  if (import.meta.env.VITE_AMIMAPER_AUTH_ADMIN_PREVIEW !== "true") throw new Error("Admin preview disabled");
+  const c = authClient();
+  const verified = await c.auth.getUser();
+  if (verified.error || !verified.data.user) throw new Error("Authentication required");
+  const { data, error } = await c.functions.invoke("amimaper-auth-admin-preview", { body });
+  if (error || !data) throw new Error("Admin request failed");
+  return data;
+}
