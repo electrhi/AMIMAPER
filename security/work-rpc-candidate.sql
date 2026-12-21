@@ -20,7 +20,8 @@ END $$;
 REVOKE ALL ON FUNCTION amimaper_private.work_actor(text) FROM PUBLIC,anon,authenticated;
 CREATE TABLE amimaper_private.meter_inventory (
  data_file text NOT NULL, meter_id text NOT NULL, address text NOT NULL,
- no_coord boolean NOT NULL, PRIMARY KEY(data_file,meter_id,address)
+ no_coord boolean NOT NULL, lat double precision, lng double precision,
+ CHECK ((no_coord AND lat IS NULL AND lng IS NULL) OR (NOT no_coord AND lat IS NOT NULL AND lng IS NOT NULL AND lat BETWEEN -90 AND 90 AND lng BETWEEN -180 AND 180)), PRIMARY KEY(data_file,meter_id,address)
 );
 ALTER TABLE amimaper_private.meter_inventory ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON amimaper_private.meter_inventory FROM PUBLIC,anon,authenticated;
@@ -31,8 +32,8 @@ BEGIN
  IF jsonb_array_length(p_rows) NOT BETWEEN 1 AND 500000 THEN RAISE EXCEPTION 'Invalid inventory size'; END IF;
  PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
  DELETE FROM amimaper_private.meter_inventory WHERE data_file=p_file;
- INSERT INTO amimaper_private.meter_inventory(data_file,meter_id,address,no_coord)
- SELECT p_file,x.meter_id,x.address,x.no_coord FROM jsonb_to_recordset(p_rows) AS x(meter_id text,address text,no_coord boolean)
+ INSERT INTO amimaper_private.meter_inventory(data_file,meter_id,address,no_coord,lat,lng)
+ SELECT p_file,x.meter_id,x.address,x.no_coord,x.lat,x.lng FROM jsonb_to_recordset(p_rows) AS x(meter_id text,address text,no_coord boolean,lat double precision,lng double precision)
  WHERE x.meter_id<>'' AND x.address IS NOT NULL AND x.no_coord IS NOT NULL;
  IF (SELECT count(*) FROM amimaper_private.meter_inventory WHERE data_file=p_file)<>jsonb_array_length(p_rows) THEN RAISE EXCEPTION 'Invalid inventory row'; END IF;
 END $$;
@@ -50,7 +51,7 @@ GRANT EXECUTE ON FUNCTION public.amimaper_invalidate_inventory(text) TO service_
 CREATE FUNCTION public.amimaper_save_status(p_file text,p_rows jsonb,p_status text,p_no_coord boolean)
 RETURNS TABLE(meter_id text) LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 #variable_conflict use_column
-DECLARE a public.users; r record; is_meter boolean; trusted_no_coord boolean;
+DECLARE a public.users; r record; is_meter boolean; trusted_no_coord boolean; trusted_lat double precision; trusted_lng double precision;
 BEGIN
  IF p_file IS NULL OR p_no_coord IS NULL THEN RAISE EXCEPTION 'Invalid input'; END IF;
  a:=amimaper_private.work_actor(p_file);
@@ -70,11 +71,12 @@ BEGIN
  ELSE
  IF r.lat IS NULL OR r.lng IS NULL OR NOT (r.lat BETWEEN -90 AND 90 AND r.lng BETWEEN -180 AND 180) THEN RAISE EXCEPTION 'Invalid coordinates'; END IF;
  END IF;
- SELECT i.no_coord INTO trusted_no_coord FROM amimaper_private.meter_inventory i
+ SELECT i.no_coord,i.lat,i.lng INTO trusted_no_coord,trusted_lat,trusted_lng FROM amimaper_private.meter_inventory i
  WHERE i.data_file=a.data_file AND i.meter_id=r.meter_id AND i.address=r.address;
  IF NOT FOUND OR trusted_no_coord IS DISTINCT FROM p_no_coord THEN RAISE EXCEPTION 'Inventory mismatch' USING ERRCODE='42501'; END IF;
+ IF r.lat IS DISTINCT FROM trusted_lat OR r.lng IS DISTINCT FROM trusted_lng THEN RAISE EXCEPTION 'Coordinate mismatch' USING ERRCODE='42501'; END IF;
  INSERT INTO public.meters AS m(data_file,meter_id,address,status,user_id,lat,lng,updated_at)
- VALUES(a.data_file,r.meter_id,r.address,p_status,a.id,r.lat,r.lng,now())
+ VALUES(a.data_file,r.meter_id,r.address,p_status,a.id,trusted_lat,trusted_lng,now())
  ON CONFLICT(data_file,meter_id,address) DO UPDATE SET status=excluded.status,user_id=excluded.user_id,lat=excluded.lat,lng=excluded.lng,updated_at=excluded.updated_at;
  RETURN QUERY SELECT r.meter_id;
  END LOOP;
