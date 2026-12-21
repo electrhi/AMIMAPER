@@ -12,13 +12,9 @@ function coordinates(bytes,cacheBytes){
  // Unwrap only actual wrappers, not a single address coordinate entry.
  while(Object.keys(cache).length===1){const v=Object.values(cache)[0];if(!v||typeof v!=="object"||"lat" in v||"lng" in v)break;cache=v;}
  const result=new Map();
- for(const r of rows){
-  const id=String(r["계기번호"]??"").replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g,"");
-  if(!id)continue;
-  const address=String(r["주소"]||"");
-  let lat=parseFloat(r.lat??r["위도"]),lng=parseFloat(r.lng??r["경도"]);
-  const matched=matchRows(cache,[{address,lat,lng}])[0];
-  lat=parseFloat(matched.lat);lng=parseFloat(matched.lng);
+ const input=rows.filter(r=>String(r["계기번호"]??"").replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g,"")).map(r=>({meter_id:String(r["계기번호"]).replace(/[\s\u00A0\u200B-\u200D\uFEFF]/g,""),address:String(r["주소"]||""),lat:parseFloat(r.lat??r["위도"]),lng:parseFloat(r.lng??r["경도"])}));
+ for(const r of matchRows(cache,input)){
+  const id=r.meter_id,address=r.address,lat=parseFloat(r.lat),lng=parseFloat(r.lng);
   const no_coord=!Number.isFinite(lat)||!Number.isFinite(lng);
   if(!no_coord&&(Math.abs(lat)>90||Math.abs(lng)>180))throw Error("Invalid coordinates");
   const key=JSON.stringify([id,address]),entry={meter_id:id,address,no_coord,lat:no_coord?null:lat,lng:no_coord?null:lng};
