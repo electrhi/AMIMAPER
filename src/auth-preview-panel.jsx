@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import WorkPreviewPanel from "./work-preview-panel.jsx";
 import { invokePreviewAdmin, signOutPreview } from "./auth-session.js";
 
 export default function AuthPreviewPanel({ onExit }) {
@@ -36,6 +37,7 @@ export default function AuthPreviewPanel({ onExit }) {
       {(action === "create" || action === "reset_password") && <input required type="password" minLength={16} maxLength={128} value={password} onChange={e=>setPassword(e.target.value)}/>}
       <button disabled={busy}>실행</button><p role="status">{message}</p>
     </form>}
+    {import.meta.env.VITE_AMIMAPER_WORK_RPC_PREVIEW === "true" && <WorkPreviewPanel />}
     <button disabled={busy} onClick={async()=>{try{await signOutPreview();onExit();}catch{setMessage("로그아웃 실패");}}}>로그아웃</button>
     <p role="status">{message}</p>
   </section>;
