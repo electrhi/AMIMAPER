@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import {createWorkUiRouting} from "../src/work-ui-routing.js";
+let calls=[],verified=0,fail=false;
+const legacy=Object.fromEntries(["saveStatus","writeMarker","deleteMarker","adminLocations"].map(name=>[name,(...args)=>{calls.push([name,args]);return "legacy";}]));
+const client={auth:{getUser:async()=>{verified++;return {data:{user:{id:"fixture"}}};}},rpc:async(name,args)=>{calls.push([name,args]);return {data:[],error:fail?Error("Denied"):null};}};
+const row={meter_id:"001",address:"가상",lat:36,lng:127},marker={id:"fixture",lat:36,lng:127,text:"test"};
+const actions=[["saveStatus",["a.xlsx",[row],"완료"]],["saveStatus",["a.xlsx",[{meter_id:"002",address:"미좌표"}],"완료",true]],["writeMarker",["a.xlsx",marker]],["deleteMarker",["a.xlsx","fixture"]],["adminLocations",[]]];
+const old=createWorkUiRouting({client,legacy});
+for(const [name,args] of actions)assert.equal(await old[name](...args),"legacy");
+assert.equal(verified,0);assert.equal(calls.length,5);
+calls=[];const secure=createWorkUiRouting({enabled:true,client,legacy});
+for(const [name,args] of actions)await secure[name](...args);
+assert.deepEqual(calls.map(c=>c[0]),["amimaper_save_status","amimaper_save_status","amimaper_marker_write","amimaper_marker_delete","amimaper_admin_locations"]);
+fail=true;for(const [name,args] of actions)await assert.rejects(secure[name](...args),/Denied/);
+assert.equal(verified,10);assert.ok(calls.every(c=>c[0].startsWith("amimaper_")));
+console.log("PASS work UI routing legacy and secure no fallback");
