@@ -37,6 +37,7 @@ jobs:
       - run: node --experimental-default-type=module security/address-transform-check.mjs
       - run: node --experimental-default-type=module security/work-rpc-check.mjs
       - run: node --experimental-default-type=module security/work-ui-routing-check.mjs
+      - run: node --experimental-default-type=module security/auth-map-profile-check.mjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
