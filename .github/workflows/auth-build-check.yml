@@ -28,6 +28,7 @@ jobs:
       - run: npm install --no-audit --no-fund
       - run: node --check src/auth-session.js && node --check security/auth-smoke.mjs
       - run: node security/excel-check.cjs
+      - run: node --experimental-default-type=module security/excel-cache-check.mjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
