@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 8
     strategy:
       fail-fast: false
@@ -30,6 +30,7 @@ jobs:
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
+      - run: npm audit --json || true
       - run: npx playwright install --with-deps chromium
       - run: |
           npx vite preview --config vite.config.performance.js --host 127.0.0.1 --port 4173 --strictPort > /tmp/amimaper-preview.log 2>&1 &
