@@ -18,6 +18,7 @@ jobs:
       VITE_KAKAO_JAVASCRIPT_KEY: dummy-build-key
       VITE_AMIMAPER_AUTH_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
     steps:
       - uses: actions/checkout@v4
         with:
