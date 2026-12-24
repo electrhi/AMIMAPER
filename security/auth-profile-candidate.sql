@@ -2,11 +2,11 @@
 -- Requires auth-links-foundation.sql already applied.
 -- Transaction fails if links exist: lifecycle migration must be reviewed first.
 BEGIN;
-DO $ BEGIN
+DO $$ BEGIN
  IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN
   RAISE EXCEPTION 'Isolated fixture approval required';
  END IF;
-END $;
+END $$;
 LOCK TABLE public.users IN SHARE ROW EXCLUSIVE MODE;
 LOCK TABLE amimaper_private.auth_links IN ACCESS EXCLUSIVE MODE;
 DO $$
