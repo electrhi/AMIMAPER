@@ -4,7 +4,9 @@ import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
-import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview } from "./auth-session.js";
+import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { verifiedWorkerMapProfile } from "./auth-map-profile.js";
+import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -1539,11 +1541,14 @@ function App() {
   const [loggedIn, setLoggedIn] = useState(false);
   const [previewUser, setPreviewUser] = useState(null);
   const previewBusyRef = useRef(false);
+  const secureMapActiveRef = useRef(false);
+  const secureRestoreAttemptedRef = useRef(false);
   useEffect(() => {
     if (!AUTH_PREVIEW) return;
     try {
       return subscribePreviewSession((event, session) => {
         if (event === "SIGNED_OUT" || !session) setPreviewUser(null);
+        if (AUTH_MAP_PREVIEW && event === "SIGNED_OUT" && secureMapActiveRef.current) window.location.reload();
       });
     } catch { setPreviewUser(null); }
   }, []);
@@ -1793,7 +1798,7 @@ const noCoordRows = React.useMemo(() => {
   };
 
   // Legacy map remains isolated from the authenticated preview until read policies are integrated.
-  const mapWorkRouting = createWorkUiRouting({enabled:false,legacy:{
+  const mapWorkRouting = createWorkUiRouting({enabled:AUTH_MAP_PREVIEW,client:AUTH_MAP_PREVIEW?getWorkPreviewClient():undefined,legacy:{
     async saveStatus(file,rows) {
       const {error}=await supabase.from("meters").upsert(rows,{onConflict:"data_file,meter_id,address"}).select("meter_id");
       if(error)throw error;
@@ -2059,6 +2064,10 @@ const metersFetchSeqRef = useRef(0);
 // 마커 조회/상태 저장 시 users 테이블의 실제 파일 배정을 확인합니다.
 // 파일 배정이 로그인 이후 변경됐다면 오래된 엑셀의 데이터를 잘못 갱신하지 않습니다.
 const getVerifiedAssignedDataFile = async () => {
+  if (AUTH_MAP_PREVIEW) {
+    if (!currentUser) throw Error("로그인한 사용자 정보가 없습니다.");
+    return (await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser)).data_file;
+  }
   const userId = String(currentUser?.id ?? "").trim();
   if (!userId) throw new Error("로그인한 사용자 정보가 없습니다.");
 
@@ -2193,6 +2202,19 @@ const fetchMetersStatusByIds = async (meterIds) => {
   const setActiveOverlay = (ov) => (window.__activeOverlayRef = ov);
 
 
+  const enterVerifiedWorkerMap = async () => {
+    const client = getWorkPreviewClient();
+    if (supabase !== client) throw Error("Authenticated shared client required");
+    const profile = await verifiedWorkerMapProfile(client);
+    // Never carry a cached workbook across authenticated identities.
+    invalidateExcelCache();
+    secureMapActiveRef.current = true;
+    await loadData(profile.data_file);
+    await verifiedWorkerMapProfile(client, profile);
+    setCurrentUser(profile);
+    setLoggedIn(true);
+  };
+
   /** 🔐 수동 로그인 처리 **/
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -2201,8 +2223,11 @@ const fetchMetersStatusByIds = async (meterIds) => {
       previewBusyRef.current = true;
       try {
         await signInPreview(user.trim(), password);
-        setPreviewUser(await restorePreviewSession());
+        if (AUTH_MAP_PREVIEW) await enterVerifiedWorkerMap();
+        else setPreviewUser(await restorePreviewSession());
       } catch {
+        secureMapActiveRef.current = false;
+        if (AUTH_MAP_PREVIEW) { invalidateExcelCache(); setData([]); setCurrentUser(null); }
         setPreviewUser(null);
         try { await signOutPreview(); } catch {}
         alert("신규 인증 테스트 로그인 실패");
@@ -2245,6 +2270,13 @@ const fetchMetersStatusByIds = async (meterIds) => {
 
   /** 🔓 로그아웃 처리 **/
   const handleLogout = () => {
+    if (AUTH_MAP_PREVIEW) {
+      secureMapActiveRef.current = false;
+      invalidateExcelCache();
+      // Existing synchronous cleanup below removes all map state immediately.
+      // Reload after sign-out also clears the phone-support module cache.
+      void signOutPreview().then(() => window.location.reload()).catch(() => alert("인증 로그아웃 실패: 다시 시도해주세요."));
+    }
     debugLog("[DEBUG][AUTH] 로그아웃");
 
     // ✅ 자동 로그인 방지: 저장된 사용자 ID 제거
@@ -2320,8 +2352,18 @@ const fetchMetersStatusByIds = async (meterIds) => {
   useEffect(() => {
     const autoLogin = async () => {
       if (AUTH_PREVIEW) {
-        try { setPreviewUser(await restorePreviewSession()); }
-        catch { setPreviewUser(null); }
+        if (AUTH_MAP_PREVIEW) {
+          if (secureRestoreAttemptedRef.current || loggedIn) return;
+          secureRestoreAttemptedRef.current = true;
+          if (previewBusyRef.current) return;
+          previewBusyRef.current = true;
+          try { if (await restorePreviewSession()) await enterVerifiedWorkerMap(); }
+          catch { secureMapActiveRef.current=false; invalidateExcelCache(); setData([]); setCurrentUser(null); try { await signOutPreview(); } catch {} }
+          finally { previewBusyRef.current=false; }
+        } else {
+          try { setPreviewUser(await restorePreviewSession()); }
+          catch { setPreviewUser(null); }
+        }
         return;
       }
       if (loggedIn) {
@@ -2448,6 +2490,7 @@ rows.forEach((d) => {
       requestFullRender.current();
     } catch (e) {
       debugError("[ERROR][DATA] 엑셀 로드 실패:", e.message);
+      if (AUTH_MAP_PREVIEW) throw e;
     }
   };
 
@@ -4678,7 +4721,7 @@ useEffect(() => {
     );
   }
 
-  if (AUTH_PREVIEW && previewUser) return <AuthPreviewPanel onExit={() => setPreviewUser(null)} />;
+  if (AUTH_PREVIEW && !AUTH_MAP_PREVIEW && previewUser) return <AuthPreviewPanel onExit={() => setPreviewUser(null)} />;
 
   /** 로그인 UI **/
   if (!loggedIn)
