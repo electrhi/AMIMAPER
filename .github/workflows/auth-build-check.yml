@@ -46,6 +46,7 @@ jobs:
       - run: node --experimental-default-type=module security/work-ui-routing-check.mjs
       - run: node --experimental-default-type=module security/auth-map-profile-check.mjs
       - run: node --experimental-default-type=module security/admin-assignment-check.mjs
+      - run: node security/password-reset-service-check.mjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
@@ -118,3 +119,7 @@ jobs:
           test "$(tail -n 1 security/session-guard-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/session-guard-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-session-guard-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -c "ALTER TABLE auth.sessions ADD COLUMN created_at timestamptz NOT NULL DEFAULT clock_timestamp();"
+          test "$(tail -n 1 security/password-reset-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/password-reset-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-password-reset-assert.sql
