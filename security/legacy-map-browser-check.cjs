@@ -51,7 +51,7 @@ const XLSX = require("xlsx");
     if(u.pathname.startsWith("/rest/v1/")||u.pathname.startsWith("/storage/v1/"))assert.equal(req.headers().authorization,"Bearer "+jwt);
     if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
      const {password,...p}=account;
-     return reply(200,profileMode==="unlinked"?[]:[{...p,worker_type:profileMode==="admin"?"관리자":p.worker_type}]);
+     return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:profileMode==="admin"?"관리자":p.worker_type}]);
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_marker_write"||u.pathname==="/rest/v1/rpc/amimaper_marker_delete"){
      const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);assert.equal(p.created_by,undefined);
@@ -177,6 +177,21 @@ const XLSX = require("xlsx");
   await comm.check();assert(await comm.isChecked());
   await comm.uncheck();assert(!(await comm.isChecked()));
   await page.reload();await page.locator("#map").waitFor();
+  if(secure){
+   profileMode="reassigned";
+   const readsBefore=mapReads;
+   await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+   assert.equal(await page.locator("#map").count(),0);
+   await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
+   assert.equal(mapReads,readsBefore);
+   console.log("PASS actual authenticated map clears on assignment change");
+   profileMode="linked";
+   await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+   await page.getByRole("button",{name:"로그인",exact:true}).click();
+   await page.locator("#map").waitFor();
+  }
   await page.getByRole("button",{name:"로그아웃",exact:true}).click();
   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
   if(secure){
