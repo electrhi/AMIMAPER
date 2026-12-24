@@ -336,12 +336,15 @@ function AdminPage({ currentUser, onBack }) {
   const assignmentBusyRef = useRef(false);
   const refreshAssignmentMfa = async () => {
     if(!readOnly)return;
-    setAssignmentReady(false);
+    if(assignmentBusyRef.current)return;
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    setAssignmentReady(false);setMfaFactors([]);setMfaFactor("");setMfaCode("");
     try {
       if(await assignmentApi.ready()){setAssignmentReady(true);setAssignmentMessage("파일 배정 인증 완료");return;}
       const factors=await assignmentApi.factors();setMfaFactors(factors);setMfaFactor(factors[0]?.id||"");
       setAssignmentMessage(factors.length?"인증 앱의 6자리 코드를 입력하세요.":"등록된 인증 앱이 없습니다. 관리자 MFA 등록이 필요합니다.");
     } catch {setAssignmentMessage("관리자 인증 상태를 확인할 수 없습니다.");}
+    finally {assignmentBusyRef.current=false;setAssignmentBusy(false);}
   };
   useEffect(()=>{if(readOnly)void refreshAssignmentMfa();},[currentUser]);
   const unlockAssignment = async () => {
@@ -624,7 +627,7 @@ function AdminPage({ currentUser, onBack }) {
       try {
         await assignmentApi.assign(userId,row.data_file??null,normalizeAssignedFileValue(fileName));
         setAssignmentMessage("파일 배정 완료");await fetchUsers();
-      } catch {setAssignmentReady(false);setAssignmentMessage("파일 배정 실패 · 인증 및 최신 배정 상태를 확인하세요.");await fetchUsers();}
+      } catch {setAssignmentReady(false);setMfaCode("");setAssignmentMessage("파일 배정 실패 · 인증 및 최신 배정 상태를 확인하세요.");await fetchUsers();}
       finally {assignmentBusyRef.current=false;setAssignmentBusy(false);}
       return;
     }

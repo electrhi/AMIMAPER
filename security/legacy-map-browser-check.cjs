@@ -15,7 +15,7 @@ const XLSX = require("xlsx");
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
-  const tokenFor=aal=>["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:authUser.id,aal,amr:[],exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
+  const tokenFor=aal=>[Buffer.from(JSON.stringify({alg:"HS256",typ:"JWT"})).toString("base64url"),Buffer.from(JSON.stringify({sub:authUser.id,aal,amr:[{method:"password",timestamp:Math.floor(Date.now()/1000)},...(aal==="aal2"?[{method:"totp",timestamp:Math.floor(Date.now()/1000)}]:[])],exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),Buffer.alloc(32,7).toString("base64url")].join(".");
   const jwt=tokenFor("aal1"),jwt2=tokenFor("aal2");
   const factor={id:"11111111-1111-4111-8111-111111111111",factor_type:"totp",status:"verified",friendly_name:"fixture OTP",created_at:"2026-01-01T00:00:00Z",updated_at:"2026-01-01T00:00:00Z"};
   const userFor=()=>profileMode==="adminReadOnly"?{...authUser,factors:[factor]}:authUser;
@@ -48,7 +48,7 @@ const XLSX = require("xlsx");
    const reply=(status,body)=>route.fulfill({status,headers,contentType:"application/json",body:JSON.stringify(body)});
    if(req.method()==="OPTIONS")return reply(200,{});
    if(secure){
-    if(u.pathname==="/auth/v1/token")return reply(200,{access_token:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:authUser});
+    if(u.pathname==="/auth/v1/token")return reply(200,{access_token:adminAal==="aal2"?jwt2:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:userFor()});
     if(u.pathname==="/auth/v1/user")return reply(200,userFor());
     if(u.pathname===("/auth/v1/factors/"+factor.id+"/challenge"))return reply(200,{id:"fixture-challenge",type:"totp",expires_at:Math.floor(Date.now()/1000)+60});
     if(u.pathname===("/auth/v1/factors/"+factor.id+"/verify")){
@@ -56,7 +56,7 @@ const XLSX = require("xlsx");
      if(req.postDataJSON().code!=="123456")return reply(400,{message:"Invalid code",error_code:"mfa_verification_failed"});
      adminAal="aal2";return reply(200,{access_token:jwt2,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:userFor()});
     }
-    if(u.pathname==="/auth/v1/logout"){logout++;return reply(200,{});}
+    if(u.pathname==="/auth/v1/logout"){logout++;adminAal="aal1";return reply(200,{});}
     if(u.pathname.startsWith("/rest/v1/")||u.pathname.startsWith("/storage/v1/"))assert.equal(req.headers().authorization,"Bearer "+(adminAal==="aal2"?jwt2:jwt));
     if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
      const {password,...p}=account;
@@ -268,6 +268,7 @@ const XLSX = require("xlsx");
    assert(await adminPage.getByRole("button",{name:"상세 편집"}).isDisabled());
    const assignment=adminPage.getByLabel("파일 배정 fixture-managed-worker");
    assert(await assignment.isDisabled());
+   await adminPage.getByText("인증 앱의 6자리 코드를 입력하세요.",{exact:true}).waitFor({timeout:15000}).catch(async e=>{throw Error("MFA setup state: "+(await adminPage.getByRole("status").allTextContents()).join(" | ")+"; "+e.message);});
    await adminPage.getByLabel("MFA 인증 코드").fill("000000");
    await adminPage.getByRole("button",{name:"파일 배정 MFA 인증"}).click();
    await adminPage.getByText("MFA 인증 실패",{exact:true}).waitFor();assert(await assignment.isDisabled());
