@@ -84,6 +84,11 @@ jobs:
       - name: Execute isolated SQL fixture
         run: |
           test "$PGHOST" = 127.0.0.1 && test "$PGDATABASE" = amimaper_fixture
+          createdb amimaper_status_hotfix_fixture
+          PGDATABASE=amimaper_status_hotfix_fixture psql -X -v ON_ERROR_STOP=1 -f security/status-index-fixture.sql
+          PGDATABASE=amimaper_status_hotfix_fixture psql -X -v ON_ERROR_STOP=1 -f security/status-index-migration-assert.sql
+          dropdb amimaper_status_hotfix_fixture
+          psql -X -v ON_ERROR_STOP=1 -c "DROP ROLE anon, authenticated, service_role;"
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-check.sql
           test "$(tail -n 1 security/work-rpc-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/work-rpc-candidate.sql; } | psql -X -v ON_ERROR_STOP=1

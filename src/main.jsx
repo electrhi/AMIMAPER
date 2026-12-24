@@ -1875,8 +1875,9 @@ const noCoordRows = React.useMemo(() => {
   // Legacy map remains isolated from the authenticated preview until read policies are integrated.
   const mapWorkRouting = createWorkUiRouting({enabled:AUTH_MAP_PREVIEW,client:AUTH_MAP_PREVIEW?getWorkPreviewClient():undefined,legacy:{
     async saveStatus(file,rows) {
-      const {error}=await supabase.from("meters").upsert(rows,{onConflict:"data_file,meter_id,address"}).select("meter_id");
+      const {data,error}=await supabase.from("meters").upsert(rows,{onConflict:"data_file,meter_id,address"}).select("meter_id");
       if(error)throw error;
+      return data;
     },
     async writeMarker(file,marker) {
       const {error}=await supabase.from("custom_markers").upsert(marker).select("id");
@@ -4513,6 +4514,16 @@ useEffect(() => {
 
 
     // ✅ 미좌표(좌표 없는) 항목 상태 변경 전용: "완료/불가"만 처리
+  // Require acknowledgment for every requested meter in either auth mode.
+  const confirmSavedMeters = (rows, payload) => {
+    if(!Array.isArray(rows)||rows.length!==payload.length)throw Error("저장 확인 실패");
+    const expected=payload.map(r=>normalizeMeterId(r.meter_id)).sort();
+    const received=rows.map(r=>normalizeMeterId(r?.meter_id)).sort();
+    if(expected.some((id,i)=>!id||id!==received[i]))throw Error("저장 확인 실패");
+  };
+  const statusSaveErrorMessage = (error) => error?.code === "23505"
+    ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요."
+    : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.";
   const updateStatusNoCoord = async (meterId, newStatus) => {
     try {
       if (!currentUser?.data_file) return;
@@ -4532,8 +4543,10 @@ useEffect(() => {
         updated_at: new Date().toISOString(),
       };
 
-      if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
-      await mapWorkRouting.saveStatus(currentUser.data_file, [payload], newStatus, true);
+      const assignedFile=await getVerifiedAssignedDataFile();
+      if(!normId||!row.meter_id||assignedFile!==payload.data_file)throw Error("할당 파일 또는 계기 정보 변경");
+      const savedRows=await mapWorkRouting.saveStatus(assignedFile, [payload], newStatus, true);
+      confirmSavedMeters(savedRows,[payload]);
       if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // ✅ 화면 즉시 반영
@@ -4544,7 +4557,7 @@ useEffect(() => {
       );
     } catch (e) {
       debugError("[ERROR][NOCOORD STATUS] 저장 실패:", e.message);
-      if (AUTH_MAP_PREVIEW) alert("미좌표 상태 저장 실패");
+      alert(statusSaveErrorMessage(e));
     }
   };
 
@@ -4582,7 +4595,8 @@ useEffect(() => {
         };
       });
 
-      await mapWorkRouting.saveStatus(assignedFile, payload, newStatus, false);
+      const savedRows=await mapWorkRouting.saveStatus(assignedFile, payload, newStatus, false);
+      confirmSavedMeters(savedRows,payload);
       if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
@@ -4624,7 +4638,7 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
 
     } catch (e) {
       debugError("[ERROR][STATUS] 저장 실패:", e.message);
-      if (AUTH_MAP_PREVIEW) alert("계기 상태 저장 실패");
+      alert(statusSaveErrorMessage(e));
     }
   };
 

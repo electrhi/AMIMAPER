@@ -12,6 +12,7 @@ const XLSX = require("xlsx");
   const workbook=XLSX.write(book,{bookType:"xlsx",type:"buffer"});
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
   const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
+  let rejectStatus=true,emptyStatus=false;
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
@@ -81,7 +82,10 @@ const XLSX = require("xlsx");
      return reply(200,[]);
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_save_status"){
-     secureWrites++;const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);
+     const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);
+     if(rejectStatus)return reply(409,{code:"23505",message:"fixture conflict"});
+     if(emptyStatus)return reply(200,[]);
+     secureWrites++;
      assert.equal(typeof p.p_no_coord,"boolean");
      for(const row of p.p_rows){assert.equal(row.user_id,undefined);assert.equal(row.data_file,undefined);const saved={...row,status:p.p_status,user_id:account.id,data_file:p.p_file,updated_at:new Date().toISOString()};writes.push(saved);statuses.set(row.meter_id,saved);}
      return reply(200,p.p_rows.map(({meter_id})=>({meter_id})));
@@ -108,11 +112,15 @@ const XLSX = require("xlsx");
    if(u.pathname==="/rest/v1/meters"){
     if(req.method()==="POST"){
      assert(!secure,"Direct write in authenticated map");
+     if(rejectStatus)return reply(409,{code:"23505",message:"fixture conflict"});
+     if(emptyStatus)return reply(200,[]);
      const body=req.postDataJSON();for(const row of body){assert.equal(row.data_file,account.data_file);assert.equal(row.user_id,account.id);writes.push(row);statuses.set(row.meter_id,row);}
      return reply(201,body.map(({meter_id})=>({meter_id})));
     }
     mapReads++;assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);
-    return reply(200,[...statuses.values()].map((row,i)=>({...row,id:i+1})));
+    const filter=u.searchParams.get("meter_id");
+    const ids=filter?.slice(4,-1).split(",").map(s=>s.replace(/^"|"$/g,""));
+    return reply(200,[...statuses.values()].map((row,i)=>({...row,id:i+1})).filter(row=>!ids||ids.includes(row.meter_id)));
    }
    if(u.pathname.includes("/storage/v1/object/")&&u.pathname.endsWith("/fixture.xlsx"))return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:workbook});
    if(u.pathname.includes("/storage/v1/object/")&&u.pathname.endsWith("/geoCache_fixture.xlsx.json"))return reply(200,{"가상시 테스트동 1":{lat:36,lng:127},"완전히다른주소":{lat:37,lng:128}});
@@ -149,15 +157,23 @@ const XLSX = require("xlsx");
   await page.waitForFunction(m=>window.__copied.includes(m),meter);
   await page.getByTitle("클릭 시 모뎀MAC 복사").dispatchEvent("click");
   await page.waitForFunction(m=>window.__copied.includes(m),mac);
-  await page.locator('[data-amimap-info="ON"]').getByRole("button",{name:"완료",exact:true}).dispatchEvent("click");
+  const done=page.locator('[data-amimap-info="ON"]').getByRole("button",{name:"완료",exact:true});
+  const deniedStatus=page.waitForEvent("dialog");await done.dispatchEvent("click");
+  assert.match((await deniedStatus).message(),/작업 상태 저장 실패/);assert.equal(writes.length,0);assert(await done.isVisible());
+  rejectStatus=false;emptyStatus=true;
+  const emptyAck=page.waitForEvent("dialog");await done.dispatchEvent("click");
+  assert.match((await emptyAck).message(),/작업 상태 저장을 확인하지 못했습니다/);assert.equal(writes.length,0);assert(await done.isVisible());
+  emptyStatus=false;await done.dispatchEvent("click");
   await page.waitForFunction(()=>!document.querySelector('[data-amimap-info="ON"]'));
   assert(writes.some(r=>r.meter_id===meter&&r.status==="완료"&&r.lat===36));
   await page.getByRole("button",{name:"미좌표 1",exact:true}).click();
   await page.getByText("미좌표 목록 (1)",{exact:true}).waitFor();
   assert(await page.getByText(new RegExp(missing)).isVisible());
-  await page.getByRole("button",{name:"완",exact:true}).click();
-  await page.waitForTimeout(300);
-  assert(writes.some(r=>r.meter_id===missing&&r.status==="완료"&&r.lat===null&&r.lng===null));
+  rejectStatus=true;const noCoordDenied=page.waitForEvent("dialog");
+  await page.getByRole("button",{name:"불",exact:true}).click();assert.match((await noCoordDenied).message(),/작업 상태 저장 실패/);assert.equal(writes.length,1);
+  rejectStatus=false;await page.getByRole("button",{name:"불",exact:true}).click();
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="불"&&b.style.background==="red"));
+  assert(writes.some(r=>r.meter_id===missing&&r.status==="불가"&&r.lat===null&&r.lng===null));
   await page.getByRole("button",{name:"닫기",exact:true}).click();
   // Exercise actual map add/edit/delete handlers, not the isolated RPC panel.
   const memoOn=page.getByRole("button",{name:"주소ON",exact:true});
@@ -202,7 +218,14 @@ const XLSX = require("xlsx");
   const comm=page.getByRole("checkbox",{name:"KS-PLC",exact:true});
   await comm.check();assert(await comm.isChecked());
   await comm.uncheck();assert(!(await comm.isChecked()));
-  await page.reload();await page.locator("#map").waitFor();
+  const verifyPersisted=async()=>{
+   await page.locator("#map").waitFor();
+   await page.waitForFunction(()=>Array.from(document.querySelectorAll('#map [data-fixture-overlay="1"]')).some(el=>el.textContent.trim()==="1"&&el.style.background==="green"));
+   await page.getByRole("button",{name:"미좌표 1",exact:true}).click();
+   await page.waitForFunction(()=>Array.from(document.querySelectorAll("button")).some(b=>b.textContent.trim()==="불"&&b.style.background==="red"));
+   await page.getByRole("button",{name:"닫기",exact:true}).click();
+  };
+  await page.reload();await verifyPersisted();
   if(secure){
    profileMode="reassigned";
    const readsBefore=mapReads;
@@ -216,7 +239,7 @@ const XLSX = require("xlsx");
    await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
    await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
    await page.getByRole("button",{name:"로그인",exact:true}).click();
-   await page.locator("#map").waitFor();
+   await verifyPersisted();
   }
   await page.getByRole("button",{name:"로그아웃",exact:true}).click();
   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
@@ -224,6 +247,13 @@ const XLSX = require("xlsx");
    await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
    assert.equal(legacyLogins,0);assert.equal(secureWrites,2);assert(logout>=1);
   }
+  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
+  await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+  await page.getByRole("button",{name:"로그인",exact:true}).click();await verifyPersisted();
+  await page.getByRole("button",{name:"로그아웃",exact:true}).click();
+  await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+  if(secure)await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
+  console.log("PASS status hotfix preserved in both auth modes: rejection, empty acknowledgment, reload and relogin");
   assert.deepEqual(errors,[]);
   // Fresh OFF-profile login: synthetic workbook only, never dial.
   await page.close();
