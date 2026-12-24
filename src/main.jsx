@@ -5,6 +5,7 @@ import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
 import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
 import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
 import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
@@ -325,6 +326,31 @@ function AdminPage({ currentUser, onBack }) {
     const p=await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
     if(p.worker_type!=="관리자")throw Error("관리자 권한이 필요합니다.");
   };
+  const assignmentApi = readOnly ? createAdminAssignmentPreview(getWorkPreviewClient(),currentUser) : null;
+  const [assignmentReady,setAssignmentReady] = useState(false);
+  const [mfaFactors,setMfaFactors] = useState([]);
+  const [mfaFactor,setMfaFactor] = useState("");
+  const [mfaCode,setMfaCode] = useState("");
+  const [assignmentMessage,setAssignmentMessage] = useState("");
+  const [assignmentBusy,setAssignmentBusy] = useState(false);
+  const assignmentBusyRef = useRef(false);
+  const refreshAssignmentMfa = async () => {
+    if(!readOnly)return;
+    setAssignmentReady(false);
+    try {
+      if(await assignmentApi.ready()){setAssignmentReady(true);setAssignmentMessage("파일 배정 인증 완료");return;}
+      const factors=await assignmentApi.factors();setMfaFactors(factors);setMfaFactor(factors[0]?.id||"");
+      setAssignmentMessage(factors.length?"인증 앱의 6자리 코드를 입력하세요.":"등록된 인증 앱이 없습니다. 관리자 MFA 등록이 필요합니다.");
+    } catch {setAssignmentMessage("관리자 인증 상태를 확인할 수 없습니다.");}
+  };
+  useEffect(()=>{if(readOnly)void refreshAssignmentMfa();},[currentUser]);
+  const unlockAssignment = async () => {
+    if(assignmentBusyRef.current)return;
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    try {await assignmentApi.unlock(mfaFactor,mfaCode);setAssignmentReady(true);setAssignmentMessage("파일 배정 인증 완료");}
+    catch {setAssignmentReady(false);setAssignmentMessage("MFA 인증 실패");}
+    finally {setMfaCode("");assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
   const [users, setUsers] = useState([]);
   const [files, setFiles] = useState([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
@@ -591,7 +617,17 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const assignFileQuickly = async (userId, fileName) => {
-    if (readOnly) return;
+    if(readOnly){
+      if(!assignmentReady||assignmentBusyRef.current)return;
+      const row=users.find(u=>u.id===userId);if(!row)return;
+      assignmentBusyRef.current=true;setAssignmentBusy(true);
+      try {
+        await assignmentApi.assign(userId,row.data_file??null,normalizeAssignedFileValue(fileName));
+        setAssignmentMessage("파일 배정 완료");await fetchUsers();
+      } catch {setAssignmentReady(false);setAssignmentMessage("파일 배정 실패 · 인증 및 최신 배정 상태를 확인하세요.");await fetchUsers();}
+      finally {assignmentBusyRef.current=false;setAssignmentBusy(false);}
+      return;
+    }
     try {
       const { error } = await supabase
         .from("users")
@@ -848,7 +884,18 @@ function AdminPage({ currentUser, onBack }) {
               <div style={{ fontSize: isMobileAdmin ? 26 : 32, fontWeight: 900, letterSpacing: "-0.03em" }}>
                 관리자 페이지
               </div>
-              {readOnly && <p role="status">신규 인증 읽기 전용 관리자 테스트 · 계정 수정 및 업로드 제한</p>}
+              {readOnly && <div style={{marginTop:12,display:"grid",gap:8}}>
+                <p>신규 인증 관리자 테스트 · 계정 수정 및 업로드 제한</p>
+                <p role="status">{assignmentMessage}</p>
+                {!assignmentReady && <>
+                  <button type="button" disabled={assignmentBusy} onClick={refreshAssignmentMfa}>파일 배정 인증 확인</button>
+                  {mfaFactors.length>0 && <>
+                    <select aria-label="관리자 인증 앱" value={mfaFactor} onChange={e=>setMfaFactor(e.target.value)}>{mfaFactors.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select>
+                    <input aria-label="MFA 인증 코드" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={mfaCode} onChange={e=>setMfaCode(e.target.value.replace(/[^0-9]/g,""))}/>
+                    <button type="button" disabled={assignmentBusy||mfaCode.length!==6||!mfaFactor} onClick={unlockAssignment}>파일 배정 MFA 인증</button>
+                  </>}
+                </>}
+              </div>}
               <div
                 style={{
                   marginTop: 10,
@@ -1208,7 +1255,8 @@ function AdminPage({ currentUser, onBack }) {
 
                       <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>파일배정</div>
                       <select
-                        disabled={readOnly}
+                        disabled={readOnly && (!assignmentReady || assignmentBusy || loadingUsers)}
+                        aria-label={readOnly ? `파일 배정 ${row.id}` : undefined}
                         value={row.data_file || "EMPTY"}
                         onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                         style={{
@@ -1288,7 +1336,8 @@ function AdminPage({ currentUser, onBack }) {
                             onClick={(e) => e.stopPropagation()}
                           >
                             <select
-                              disabled={readOnly}
+                              disabled={readOnly && (!assignmentReady || assignmentBusy || loadingUsers)}
+                        aria-label={readOnly ? `파일 배정 ${row.id}` : undefined}
                         value={row.data_file || "EMPTY"}
                               onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                               style={{
