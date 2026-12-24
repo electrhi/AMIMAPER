@@ -47,6 +47,7 @@ jobs:
           npx vite preview --config vite.config.performance.js --host 127.0.0.1 --port 4173 --strictPort > /tmp/amimaper-preview.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:4173/ >/dev/null && break; sleep 1; done
           node security/browser-check.cjs
+          if [ "$VITE_AMIMAPER_AUTH_PREVIEW" = false ]; then node security/legacy-map-browser-check.cjs; fi
 
       - run: npm audit --audit-level=high
 
