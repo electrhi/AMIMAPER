@@ -11,7 +11,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preview: ["false", "true"]
+        include:
+          - preview: "false"
+            map_preview: "false"
+          - preview: "true"
+            map_preview: "false"
+          - preview: "true"
+            map_preview: "true"
     env:
       VITE_SUPABASE_URL: http://127.0.0.1:54321
       VITE_SUPABASE_KEY: dummy-public-build-key
@@ -19,6 +25,7 @@ jobs:
       VITE_AMIMAPER_AUTH_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_AUTH_MAP_PREVIEW: ${{ matrix.map_preview }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,8 +53,8 @@ jobs:
       - run: |
           npx vite preview --config vite.config.performance.js --host 127.0.0.1 --port 4173 --strictPort > /tmp/amimaper-preview.log 2>&1 &
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:4173/ >/dev/null && break; sleep 1; done
-          node security/browser-check.cjs
-          if [ "$VITE_AMIMAPER_AUTH_PREVIEW" = false ]; then node security/legacy-map-browser-check.cjs; fi
+          if [ "$VITE_AMIMAPER_AUTH_MAP_PREVIEW" = false ]; then node security/browser-check.cjs; fi
+          if [ "$VITE_AMIMAPER_AUTH_PREVIEW" = false ] || [ "$VITE_AMIMAPER_AUTH_MAP_PREVIEW" = true ]; then node security/legacy-map-browser-check.cjs; fi
 
       - run: npm audit --audit-level=high
 
