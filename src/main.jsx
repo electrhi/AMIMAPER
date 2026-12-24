@@ -5,7 +5,7 @@ import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
 import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
-import { verifiedWorkerMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
+import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
 import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
@@ -319,6 +319,12 @@ const isAssignableExcelFileName = (name) => {
 };
 
 function AdminPage({ currentUser, onBack }) {
+  const readOnly = AUTH_MAP_PREVIEW;
+  const verifyAdmin = async () => {
+    if (!readOnly) return;
+    const p=await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+    if(p.worker_type!=="관리자")throw Error("관리자 권한이 필요합니다.");
+  };
   const [users, setUsers] = useState([]);
   const [files, setFiles] = useState([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
@@ -419,13 +425,15 @@ function AdminPage({ currentUser, onBack }) {
   const fetchUsers = async () => {
     setLoadingUsers(true);
     try {
+      await verifyAdmin();
       const { data, error } = await supabase
         .from("users")
-        .select("*")
+        .select(readOnly ? "id,data_file,can_view_others,Group,category,worker_type,info" : "*")
         .neq("worker_type", "관리자")
         .order("id", { ascending: true });
 
       if (error) throw error;
+      await verifyAdmin();
       setUsers(data || []);
     } catch (err) {
       debugError("[ADMIN][USERS] fetch 실패:", err.message);
@@ -438,6 +446,7 @@ function AdminPage({ currentUser, onBack }) {
   const fetchFiles = async () => {
     setLoadingFiles(true);
     try {
+      await verifyAdmin();
       const [metaRes, storageRes] = await Promise.all([
         supabase
           .from("excel_files")
@@ -456,6 +465,7 @@ function AdminPage({ currentUser, onBack }) {
       }
       if (storageRes.error) throw storageRes.error;
 
+      await verifyAdmin();
       const metaRows = metaRes.data || [];
       const storageRows = storageRes.data || [];
 
@@ -521,6 +531,7 @@ function AdminPage({ currentUser, onBack }) {
   }, []);
 
   const openEdit = (row) => {
+    if (readOnly) return;
     setEditing({
       originalId: row.id,
       id: row.id ?? "",
@@ -534,6 +545,7 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const saveUser = async () => {
+    if (readOnly) return;
     if (!editing?.originalId) return;
 
     const nextId = String(editing.id ?? "").trim();
@@ -579,6 +591,7 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const assignFileQuickly = async (userId, fileName) => {
+    if (readOnly) return;
     try {
       const { error } = await supabase
         .from("users")
@@ -640,6 +653,7 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const handleUpload = async () => {
+    if (readOnly) return;
     if (!selectedFile) {
       alert("업로드할 엑셀 파일을 선택해주세요.");
       return;
@@ -834,6 +848,7 @@ function AdminPage({ currentUser, onBack }) {
               <div style={{ fontSize: isMobileAdmin ? 26 : 32, fontWeight: 900, letterSpacing: "-0.03em" }}>
                 관리자 페이지
               </div>
+              {readOnly && <p role="status">신규 인증 읽기 전용 관리자 테스트 · 계정 수정 및 업로드 제한</p>}
               <div
                 style={{
                   marginTop: 10,
@@ -984,6 +999,7 @@ function AdminPage({ currentUser, onBack }) {
                 </div>
                 <input
                   id="admin-upload-input"
+                  disabled={readOnly}
                   type="file"
                   accept=".xlsx"
                   onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
@@ -991,7 +1007,7 @@ function AdminPage({ currentUser, onBack }) {
                 />
               </label>
 
-              <button onClick={handleUpload} disabled={uploading} style={primaryButton}>
+              <button onClick={handleUpload} disabled={readOnly || uploading} style={primaryButton}>
                 {uploading ? "업로드 처리 중..." : "엑셀 업로드 시작"}
               </button>
             </div>
@@ -1158,7 +1174,7 @@ function AdminPage({ currentUser, onBack }) {
                           <div style={{ fontWeight: 900, fontSize: 16, color: "#0f172a" }}>{row.id}</div>
                           <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>{row.worker_type || USER_ROLE.MODEM}</div>
                         </div>
-                        <button onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
+                        <button disabled={readOnly} onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
                           상세 편집
                         </button>
                       </div>
@@ -1192,6 +1208,7 @@ function AdminPage({ currentUser, onBack }) {
 
                       <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>파일배정</div>
                       <select
+                        disabled={readOnly}
                         value={row.data_file || "EMPTY"}
                         onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                         style={{
@@ -1271,7 +1288,8 @@ function AdminPage({ currentUser, onBack }) {
                             onClick={(e) => e.stopPropagation()}
                           >
                             <select
-                              value={row.data_file || "EMPTY"}
+                              disabled={readOnly}
+                        value={row.data_file || "EMPTY"}
                               onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                               style={{
                                 width: 240,
@@ -2221,13 +2239,14 @@ const fetchMetersStatusByIds = async (meterIds) => {
   const enterVerifiedWorkerMap = async () => {
     const client = getWorkPreviewClient();
     if (supabase !== client) throw Error("Authenticated shared client required");
-    const profile = await verifiedWorkerMapProfile(client);
+    const profile = await verifiedActiveMapProfile(client);
     // Never carry a cached workbook across authenticated identities.
     invalidateExcelCache();
     secureAuthIdRef.current = profile.auth_user_id;
     secureMapActiveRef.current = true;
-    await loadData(profile.data_file);
-    await verifiedWorkerMapProfile(client, profile);
+    if (profile.worker_type!=="관리자") await loadData(profile.data_file);
+    else setData([]);
+    await verifiedActiveMapProfile(client, profile);
     if (!secureMapActiveRef.current) throw Error("Session closed");
     setCurrentUser(profile);
     setLoggedIn(true);
@@ -2378,7 +2397,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
     const verify = async () => {
       if (disposed || pending || !secureMapActiveRef.current || document.visibilityState === "hidden") return;
       pending = true;
-      try { await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser); }
+      try { await verifiedActiveMapProfile(getWorkPreviewClient(), currentUser); }
       catch {
         if (!disposed && secureMapActiveRef.current) handleLogout();
       } finally { pending = false; }
@@ -4570,7 +4589,18 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
   otherUserOverlays.current.forEach((ov) => ov.setMap(null));
   otherUserOverlays.current = [];
 
-  const locationResult = await mapWorkRouting.adminLocations();
+  let locationResult;
+  if (AUTH_MAP_PREVIEW) {
+    try {
+      await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+      locationResult=await mapWorkRouting.adminLocations();
+      await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+      if (!secureMapActiveRef.current) return;
+    } catch (error) {
+      debugError("[ADMIN][LOCATIONS] 조회 실패:",error.message);
+      return;
+    }
+  } else locationResult = await mapWorkRouting.adminLocations();
   if (!locationResult) return;
   const {rows,allowedUserIds,workerTypeByUser}=locationResult;
 
@@ -5682,7 +5712,9 @@ useEffect(() => {
         </button>
 
         <button
+          disabled={AUTH_MAP_PREVIEW && isAdmin}
           onClick={() => {
+            if (AUTH_MAP_PREVIEW && isAdmin) return;
             setIsAddMarkerMode((v) => {
               const next = !v;
               if (!next) cleanupDraftMarker(); // 끌 때 임시 마커/입력창 정리

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {createAuthMapProfile,verifiedWorkerMapProfile} from "../src/auth-map-profile.js";
+import {createAuthMapProfile,verifiedWorkerMapProfile,verifiedActiveMapProfile} from "../src/auth-map-profile.js";
 let calls=[],authenticated=true,denied=false,total=0,authId="auth-fixture";
 let rows=[{id:"fixture",data_file:"a.xlsx",worker_type:"모뎀작업자",password:"never expose"}];
 const client={
@@ -32,3 +32,11 @@ for(const [key,value] of Object.entries({id:"another",data_file:"b.xlsx",worker_
 authId="other-auth";await assert.rejects(verifiedWorkerMapProfile(client,expected),/Profile changed/);
 authenticated=false;await assert.rejects(verifiedWorkerMapProfile(client,expected),/Authentication/);
 console.log("PASS authenticated map identity and profile change detection");
+
+authenticated=true;authId="admin-auth";rows=[{id:"admin-fixture",worker_type:"관리자",data_file:""}];
+const admin=await verifiedActiveMapProfile(client);
+assert.equal(admin.id,"admin-fixture");assert.equal(admin.data_file,"");
+await assert.rejects(api.download(),/Assigned/);
+for(const role of ["admin","모뎀작업자","개통"]){rows=[{id:"admin-fixture",worker_type:role,data_file:"",can_view_others:true}];await assert.rejects(verifiedActiveMapProfile(client));}
+rows=[{id:"admin-fixture",worker_type:"관리자",data_file:"a.xlsx"}];await assert.rejects(verifiedActiveMapProfile(client),/Assigned administrator/);
+console.log("PASS exact administrator role and no-file map profile");

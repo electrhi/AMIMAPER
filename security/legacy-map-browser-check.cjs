@@ -13,7 +13,7 @@ const XLSX = require("xlsx");
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
   const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
   let rejectMarker=false;
-  let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0;
+  let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
   const jwt=["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:authUser.id,exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
   await context.addInitScript(()=>{
@@ -51,7 +51,11 @@ const XLSX = require("xlsx");
     if(u.pathname.startsWith("/rest/v1/")||u.pathname.startsWith("/storage/v1/"))assert.equal(req.headers().authorization,"Bearer "+jwt);
     if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
      const {password,...p}=account;
-     return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:profileMode==="admin"?"관리자":p.worker_type}]);
+     return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="adminReadOnly"?"":profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:["admin","adminReadOnly"].includes(profileMode)?"관리자":p.worker_type}]);
+    }
+    if(u.pathname==="/rest/v1/rpc/amimaper_admin_locations"){
+     assert.equal(profileMode,"adminReadOnly");adminLocationReads++;
+     return reply(200,[{user_id:"fixture-location-worker",worker_type:"모뎀작업자",data_file:"fixture.xlsx",lat:36,lng:127,address:"가상",updated_at:new Date().toISOString()}]);
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_marker_write"||u.pathname==="/rest/v1/rpc/amimaper_marker_delete"){
      const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);assert.equal(p.created_by,undefined);
@@ -69,11 +73,17 @@ const XLSX = require("xlsx");
     }
    }
    if(u.pathname==="/rest/v1/users"){
+    if(secure && profileMode==="adminReadOnly"){
+     assert.equal(req.method(),"GET");assert.equal(u.searchParams.get("select"),"id,data_file,can_view_others,Group,category,worker_type,info");
+     return reply(200,[{id:"fixture-managed-worker",worker_type:"모뎀작업자",data_file:"fixture.xlsx"}]);
+    }
     assert.equal(u.searchParams.get("id"),"eq."+account.id);
     if(secure)assert.equal(u.searchParams.get("select"),"info,worker_type");else legacyLogins++;
     if(secure)return reply(200,{info:account.info,worker_type:account.worker_type});
     return reply(200,req.headers().accept?.includes("vnd.pgrst.object")?account:[account]);
    }
+   if(secure && profileMode==="adminReadOnly" && u.pathname==="/rest/v1/excel_files")return reply(200,[{id:1,file_name:"fixture.xlsx",status:"ready",progress_pct:100}]);
+   if(secure && profileMode==="adminReadOnly" && u.pathname==="/storage/v1/object/list/excels")return reply(200,[{name:"fixture.xlsx",id:"fixture-object"}]);
    if(u.pathname==="/rest/v1/custom_markers"){
     if(req.method()==="GET"){assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);return reply(200,[...custom.values()]);}
     assert(!secure,"Direct marker write in authenticated map");
@@ -222,6 +232,28 @@ const XLSX = require("xlsx");
    assert.equal((await blocked).message(),"인증 또는 연락처 조회 권한을 확인할 수 없습니다.");
    assert.equal(await phoneButton.getAttribute("data-phone"),"");
    profileMode="linked";
+  }
+  if(secure){
+   await phonePage.getByRole("button",{name:"로그아웃",exact:true}).click();
+   await phonePage.getByRole("button",{name:"로그인",exact:true}).waitFor();
+   await phonePage.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
+   await phonePage.close();profileMode="adminReadOnly";
+   const adminPage=await context.newPage();adminPage.on("pageerror",e=>errors.push(e.message));adminPage.on("dialog",d=>d.accept());
+   await adminPage.goto("http://127.0.0.1:4173");
+   await adminPage.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+   await adminPage.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+   await adminPage.getByRole("button",{name:"로그인",exact:true}).click();
+   await adminPage.getByText("fixture-location-worker",{exact:true}).waitFor();
+   assert(adminLocationReads>0);
+   assert(await adminPage.getByRole("button",{name:"➕ 추가",exact:true}).isDisabled());
+   await adminPage.getByRole("button",{name:/관리자 페이지/}).click();
+   await adminPage.getByText("fixture-managed-worker",{exact:true}).waitFor();
+   await adminPage.getByText("파일 목록",{exact:true}).waitFor();
+   assert(await adminPage.getByRole("button",{name:"엑셀 업로드 시작"}).isDisabled());
+   assert(await adminPage.getByRole("button",{name:"상세 편집"}).isDisabled());
+   await adminPage.getByRole("button",{name:"지도로 돌아가기"}).click();
+   await adminPage.getByText("fixture-location-worker",{exact:true}).waitFor();
+   console.log("PASS actual authenticated read-only admin map and console");
   }
   assert.deepEqual(errors,[]);
   console.log("PASS actual map contact privacy and phone lookup"+(secure?" with changed-profile denial":""));
