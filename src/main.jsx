@@ -1450,6 +1450,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>역할</span>
                   <select
+                    aria-label="역할"
                     value={editing.worker_type}
                     onChange={(e) => setEditing((prev) => ({ ...prev, worker_type: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1463,6 +1464,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>조회권한</span>
                   <select
+                    aria-label="조회권한"
                     value={editing.can_view_others ? "true" : "false"}
                     onChange={(e) =>
                       setEditing((prev) => ({
@@ -1482,6 +1484,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>권역</span>
                   <input
+                    aria-label="권역"
                     value={editing.category}
                     onChange={(e) => setEditing((prev) => ({ ...prev, category: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1491,6 +1494,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>조</span>
                   <input
+                    aria-label="조"
                     value={editing.Group}
                     onChange={(e) => setEditing((prev) => ({ ...prev, Group: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}

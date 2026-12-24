@@ -114,3 +114,7 @@ jobs:
           test "$(tail -n 1 security/admin-profile-edit-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-profile-edit-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-profile-edit-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -c "CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid NOT NULL); INSERT INTO auth.sessions VALUES ('10000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000001'),('10000000-0000-0000-0000-000000000004','00000000-0000-0000-0000-000000000004');"
+          test "$(tail -n 1 security/session-guard-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/session-guard-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-session-guard-assert.sql
