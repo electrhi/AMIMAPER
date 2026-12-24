@@ -2,6 +2,11 @@
 -- Requires auth-links-foundation.sql already applied.
 -- Transaction fails if links exist: lifecycle migration must be reviewed first.
 BEGIN;
+DO $ BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN
+  RAISE EXCEPTION 'Isolated fixture approval required';
+ END IF;
+END $;
 LOCK TABLE public.users IN SHARE ROW EXCLUSIVE MODE;
 LOCK TABLE amimaper_private.auth_links IN ACCESS EXCLUSIVE MODE;
 DO $$
@@ -45,7 +50,6 @@ AS $$
 $$;
 REVOKE ALL ON FUNCTION public.amimaper_auth_profile() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.amimaper_auth_profile() TO authenticated;
-COMMIT;
 -- BLOCKER: legacy users table is still writable by anon/authenticated.
 -- Never provision real links or trust returned roles for authorization until
 -- legacy writes are secured and account password/reset lifecycle is reviewed.
@@ -55,3 +59,4 @@ COMMIT;
 -- drop trigger amimaper_invalidate_renamed_link on public.users;
 -- drop function amimaper_private.invalidate_renamed_link();
 -- alter table amimaper_private.auth_links drop constraint auth_links_legacy_fk;
+ROLLBACK;
