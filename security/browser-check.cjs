@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
  const browser = await chromium.launch({headless:true});
  try {
   const context = await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
-  let tokens=0, legacy=0, logout=0, reject=true, denyRpc=false, directWrites=0;
+  let tokens=0, legacy=0, logout=0, reject=true, denyRpc=false, directWrites=0, profileMode='linked', mapReads=0;
   const rpcCalls=[];
   const user={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"preview@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
   const jwt=["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:user.id,exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
@@ -19,9 +19,9 @@ const assert = require("node:assert/strict");
    if(u.pathname==="/auth/v1/token"){tokens++;return reject?reply(400,{code:400,error_code:"invalid_credentials",msg:"Invalid login credentials"}):reply(200,{access_token:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user});}
    if(u.pathname==="/auth/v1/user") return reply(200,user);
    if(u.pathname==="/auth/v1/logout"){logout++;return reply(200,{});}
-   if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile")return reply(200,[{id:"fixture",data_file:"assigned.xlsx",worker_type:"모뎀작업자"}]);
-   if(u.pathname==="/rest/v1/meters" && route.request().method()==="GET"){assert.equal(u.searchParams.get("data_file"),"eq.assigned.xlsx");return reply(200,[{meter_id:"001"}]);}
-   if(u.pathname==="/storage/v1/object/authenticated/excels/assigned.xlsx" || u.pathname==="/storage/v1/object/excels/assigned.xlsx")return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:"fixture"});
+   if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){assert.equal(route.request().headers().authorization,"Bearer "+jwt);return profileMode==="denied"?reply(403,{code:"42501",message:"Denied"}):reply(200,profileMode==="unlinked"?[]:[{id:"fixture",data_file:"assigned.xlsx",worker_type:"모뎀작업자"}]);}
+   if(u.pathname==="/rest/v1/meters" && route.request().method()==="GET"){mapReads++;assert.equal(route.request().headers().authorization,"Bearer "+jwt);assert.equal(u.searchParams.get("data_file"),"eq.assigned.xlsx");return reply(200,[{meter_id:"001"}]);}
+   if(u.pathname==="/storage/v1/object/authenticated/excels/assigned.xlsx" || u.pathname==="/storage/v1/object/excels/assigned.xlsx"){mapReads++;assert.equal(route.request().headers().authorization,"Bearer "+jwt);return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:"fixture"});}
    if(u.pathname.startsWith("/rest/v1/rpc/")){rpcCalls.push({name:u.pathname.split("/").pop(),body:route.request().postDataJSON()});return denyRpc?reply(403,{code:"42501",message:"Denied"}):reply(200,[]);}
    if(u.pathname.startsWith("/rest/v1/") && ["POST","PATCH","DELETE"].includes(route.request().method()))directWrites++;
    if(u.pathname==="/rest/v1/users"){legacy++;return reply(406,{code:"PGRST116",message:"No rows"});}
@@ -72,6 +72,17 @@ const assert = require("node:assert/strict");
     await panel.getByText("계기 조회 완료: 1",{exact:true}).waitFor();
     await panel.getByRole("button",{name:"할당 엑셀 확인"}).click();
     await panel.getByText("엑셀 다운로드 확인: 7 bytes",{exact:true}).waitFor();
+    assert.equal(mapReads,2);
+    for(const mode of ["unlinked","denied"]){
+     profileMode=mode;
+     for(const name of ["할당 프로필 확인","할당 계기 조회","할당 엑셀 확인"]){
+      await panel.getByRole("button",{name,exact:true}).click();
+      await panel.getByText("RPC 처리 실패 (기존 DB 요청으로 전환하지 않음)",{exact:true}).waitFor();
+      await panel.getByRole("button",{name,exact:true}).waitFor({state:"visible"});
+      assert.equal(mapReads,2);assert.equal(legacy,0);
+     }
+    }
+    console.log("PASS browser unlinked and denied profiles block map reads");
     console.log("PASS browser authenticated assigned reads");
     console.log("PASS browser work RPC buttons and no fallback");
    }
