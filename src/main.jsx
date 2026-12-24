@@ -4281,12 +4281,13 @@ useEffect(() => {
         updated_at: new Date().toISOString(),
       };
 
-      const { error } = await supabase
+      const { data: savedRows, error } = await supabase
         .from("meters")
         .upsert([payload], { onConflict: "data_file,meter_id,address" })
         .select("meter_id");
 
       if (error) throw error;
+      if (!Array.isArray(savedRows) || savedRows.length !== 1) throw Error("저장 확인 실패");
 
       // ✅ 화면 즉시 반영
       setData((prev) =>
@@ -4296,6 +4297,7 @@ useEffect(() => {
       );
     } catch (e) {
       debugError("[ERROR][NOCOORD STATUS] 저장 실패:", e.message);
+      alert(e?.code === "23505" ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요." : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.");
     }
   };
 
@@ -4333,12 +4335,13 @@ useEffect(() => {
         };
       });
 
-      const { error: upsertError } = await supabase
+      const { data: savedRows, error: upsertError } = await supabase
   .from("meters")
   .upsert(payload, { onConflict: "data_file,meter_id,address" })
   .select("meter_id"); // ✅ 응답 최소화
 
 if (upsertError) throw upsertError;
+if (!Array.isArray(savedRows) || savedRows.length !== payload.length) throw Error("저장 확인 실패");
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
       // 위 meters UPSERT가 완료되면 관리자 위치 조회에도 자동 반영되므로
@@ -4379,6 +4382,7 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
 
     } catch (e) {
       debugError("[ERROR][STATUS] 저장 실패:", e.message);
+      alert(e?.code === "23505" ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요." : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.");
     }
   };
 
