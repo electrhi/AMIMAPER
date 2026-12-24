@@ -1,0 +1,53 @@
+name: Status persistence hotfix
+on:
+  push:
+    branches: [fix/status-persistence-20261224]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      VITE_SUPABASE_URL: http://127.0.0.1:54321
+      VITE_SUPABASE_KEY: dummy-public-build-key
+      VITE_KAKAO_JAVASCRIPT_KEY: dummy-build-key
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - run: npm install --no-save --no-package-lock playwright@1.58.2
+      - run: npx playwright install --with-deps chromium
+      - run: |
+          npx vite preview --config vite.config.performance.js --host 127.0.0.1 --port 4173 --strictPort >/tmp/amimaper-preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:4173/ >/dev/null && break; sleep 1; done
+          node security/status-persistence-browser.cjs
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: amimaper_fixture
+        ports:
+          - 54329:5432
+        options: --health-cmd "pg_isready -U postgres -d amimaper_fixture" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 54329
+      PGUSER: postgres
+      PGPASSWORD: fixture-only
+      PGDATABASE: amimaper_fixture
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          test "$PGHOST" = 127.0.0.1 && test "$PGDATABASE" = amimaper_fixture
+          psql -X -v ON_ERROR_STOP=1 -f security/status-index-fixture.sql
