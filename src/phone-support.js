@@ -1,5 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import { AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { verifiedWorkerMapProfile } from "./auth-map-profile.js";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_KEY;
@@ -127,9 +129,15 @@ const makeContactRow = (row, rowIndex) => {
 };
 
 const loadContactsForCurrentUser = async (force = false) => {
-  let userId = "";
+  let userId = "", verifiedProfile = null;
   try {
-    userId = normalizeText(localStorage.getItem(USER_ID_STORAGE_KEY));
+    if (AUTH_MAP_PREVIEW) {
+      if (supabase !== getWorkPreviewClient()) return [];
+      verifiedProfile = await verifiedWorkerMapProfile(supabase);
+      if (String(verifiedProfile.info || "OFF").trim().toUpperCase() === "ON") return [];
+      userId = verifiedProfile.id;
+      force = true;
+    } else userId = normalizeText(localStorage.getItem(USER_ID_STORAGE_KEY));
   } catch (_) {
     return [];
   }
@@ -155,7 +163,7 @@ const loadContactsForCurrentUser = async (force = false) => {
   }
 
   preloadPromise = (async () => {
-    const { data: userRows, error: userError } = await supabase
+    const { data: userRows, error: userError } = verifiedProfile ? {data:[verifiedProfile],error:null} : await supabase
       .from("users")
       .select("data_file")
       .eq("id", userId)
@@ -385,7 +393,7 @@ const injectPhoneButton = (popup) => {
   phoneButton.style.cursor = "pointer";
   phoneButton.setAttribute("aria-label", "고객에게 전화 걸기");
 
-  phoneButton.addEventListener("click", (event) => {
+  phoneButton.addEventListener("click", async (event) => {
     event.preventDefault();
     event.stopPropagation();
 
@@ -400,6 +408,12 @@ const injectPhoneButton = (popup) => {
       return;
     }
 
+    if (AUTH_MAP_PREVIEW) {
+      try {
+        const p=await verifiedWorkerMapProfile(supabase);
+        if (p.id!==loadedUserId || p.data_file!==loadedFileName || String(p.info || "OFF").trim().toUpperCase()==="ON") throw Error("Profile changed");
+      } catch { alert("인증 또는 연락처 조회 권한을 확인할 수 없습니다."); return; }
+    }
     window.location.href = `tel:${phone}`;
   });
 
@@ -492,6 +506,8 @@ const startPopupObserver = () => {
 };
 
 const startContactPreload = () => {
+  // Auth map uses freshly verified profiles on popup access, never legacy stored IDs.
+  if (AUTH_MAP_PREVIEW) return;
   const tick = () => {
     let userId = "";
     try {
