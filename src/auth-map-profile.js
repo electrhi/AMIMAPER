@@ -7,7 +7,7 @@ export function createAuthMapProfile(client) {
   if(!Array.isArray(data)||data.length!==1||!data[0].id)throw Error("Linked profile required");
   const {id,data_file,worker_type,can_view_others,Group,category,info}=data[0];
   if(typeof data_file!=="string"||!data_file.trim()||/^(null|none|-)$/i.test(data_file.trim()))throw Error("Assigned file required");
-  return {id,data_file,worker_type,can_view_others,Group,category,info};
+  return {id,data_file,worker_type,can_view_others,Group,category,info,auth_user_id:verified.data.user.id};
  }
  async function download(cache=false){
   const p=await profile();
@@ -41,6 +41,6 @@ export async function verifiedWorkerMapProfile(client, expected=null) {
  if(!["계기작업자","모뎀작업자","개통"].includes(p.worker_type))throw Error("Worker role not supported in isolated map preview");
  if(p.worker_type==="개통" && (p.can_view_others===true || String(p.can_view_others).toLowerCase()==="y"))throw Error("Ambiguous legacy role");
  if(/^(empty|null|none|-)$/i.test(p.data_file.trim()))throw Error("Assigned file required");
- if(expected&&(p.id!==expected.id||p.data_file!==expected.data_file||p.worker_type!==expected.worker_type))throw Error("Profile changed; sign in again");
+ if(expected&&["auth_user_id","id","data_file","worker_type","can_view_others","Group","category","info"].some(key=>p[key]!==expected[key]))throw Error("Profile changed; sign in again");
  return p;
 }
