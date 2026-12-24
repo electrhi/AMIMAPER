@@ -4,6 +4,8 @@ import { createClient } from "@supabase/supabase-js";
 // This client must not be used for business data until RLS is ready.
 let client;
 export const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
+export const AUTH_MAP_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW === "true";
+if (AUTH_MAP_PREVIEW && (!AUTH_PREVIEW || import.meta.env.VITE_AMIMAPER_WORK_RPC_PREVIEW !== "true")) throw Error("Map preview requires isolated Auth and work RPC previews");
 function authClient() {
   if (!AUTH_PREVIEW) {
     throw new Error("Auth preview is disabled");
