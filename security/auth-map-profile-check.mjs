@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import {createAuthMapProfile} from "../src/auth-map-profile.js";
-let calls=[],authenticated=true,denied=false,total=0;
+import {createAuthMapProfile,verifiedWorkerMapProfile} from "../src/auth-map-profile.js";
+let calls=[],authenticated=true,denied=false,total=0,authId="auth-fixture";
 let rows=[{id:"fixture",data_file:"a.xlsx",worker_type:"모뎀작업자",password:"never expose"}];
 const client={
- auth:{getUser:async()=>({data:{user:authenticated?{id:"auth-fixture"}:null}})},
+ auth:{getUser:async()=>({data:{user:authenticated?{id:authId}:null}})},
  rpc:async(name)=>{calls.push(name);return {data:rows,error:denied?Error("Denied"):null};},
  storage:{from:bucket=>({download:async name=>{calls.push([bucket,name]);return {data:"fixture bytes"};}})},
  from:table=>({select:columns=>({eq:(key,value)=>{calls.push([table,columns,key,value]);const q={order:()=>q,range:async(start,end)=>({data:Array.from({length:Math.max(0,Math.min(total-start,end-start+1))},(_,i)=>({meter_id:String(start+i)}))})};return q;}})})
@@ -21,3 +21,14 @@ rows=[{id:"fixture",data_file:"NULL"}];await assert.rejects(api.download(),/Assi
 rows=[{id:"fixture",data_file:"a.xlsx"}];denied=true;await assert.rejects(api.download(),/Denied/);
 assert.equal(calls.filter(Array.isArray).length,0);
 console.log("PASS authenticated profile and assigned private map reads");
+
+denied=false;rows=[{id:"fixture",data_file:"a.xlsx",worker_type:"모뎀작업자",info:"OFF",can_view_others:false,Group:1,category:2}];
+const expected=await verifiedWorkerMapProfile(client);
+assert.equal(expected.auth_user_id,"auth-fixture");
+for(const [key,value] of Object.entries({id:"another",data_file:"b.xlsx",worker_type:"계기작업자",info:"ON",can_view_others:true,Group:2,category:3})){
+ const original=rows[0];rows=[{...original,[key]:value}];
+ await assert.rejects(verifiedWorkerMapProfile(client,expected),/Profile changed/);rows=[original];
+}
+authId="other-auth";await assert.rejects(verifiedWorkerMapProfile(client,expected),/Profile changed/);
+authenticated=false;await assert.rejects(verifiedWorkerMapProfile(client,expected),/Authentication/);
+console.log("PASS authenticated map identity and profile change detection");
