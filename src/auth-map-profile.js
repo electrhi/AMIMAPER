@@ -44,3 +44,12 @@ export async function verifiedWorkerMapProfile(client, expected=null) {
  if(expected&&["auth_user_id","id","data_file","worker_type","can_view_others","Group","category","info"].some(key=>p[key]!==expected[key]))throw Error("Profile changed; sign in again");
  return p;
 }
+
+// Bind an overlay to the exact verified map profile without storing identity in DOM attributes.
+const popupProfiles = new WeakMap();
+export function bindAuthenticatedPopup(popup, profile) {
+ popupProfiles.set(popup, Object.freeze({...profile}));
+}
+export function authenticatedPopupProfile(popup) {
+ return popupProfiles.get(popup) || null;
+}

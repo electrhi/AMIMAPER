@@ -5,7 +5,7 @@ import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
 import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
-import { verifiedWorkerMapProfile } from "./auth-map-profile.js";
+import { verifiedWorkerMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
 import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
@@ -3603,6 +3603,7 @@ const runSearch = () => {
           const popupEl = document.createElement("div");
           // phone-support.js에서도 동일한 ON/OFF 설정을 사용합니다.
           popupEl.dataset.amimapInfo = popupPrivacyOn ? "ON" : "OFF";
+          if (AUTH_MAP_PREVIEW) bindAuthenticatedPopup(popupEl, currentUser);
           popupEl.style.cssText = `
             position: relative;
             background:white;

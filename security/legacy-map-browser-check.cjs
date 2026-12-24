@@ -6,8 +6,8 @@ const XLSX = require("xlsx");
  const browser=await chromium.launch({headless:true});
  try{
   const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
-  const meter="00012345678",missing="00012345679",mac="AABBCC112233";
-  const rows=[{"계기번호":meter,"주소":"가상시 테스트동 1","도로명주소":"가상도로 1","모뎀MAC":mac,"M/S":"M","통신방식":"KS-PLC","리스트번호":"1",lat:36,lng:127},{"계기번호":missing,"주소":"미좌표시 별개동 900","통신방식":"LTE","리스트번호":"2"}];
+  const meter="00012345678",missing="00012345679",mac="AABBCC112233",phone="01000000000";
+  const rows=[{"계기번호":meter,"주소":"가상시 테스트동 1","도로명주소":"가상도로 1","모뎀MAC":mac,"고객연락처":phone,"M/S":"M","통신방식":"KS-PLC","리스트번호":"1",lat:36,lng:127},{"계기번호":missing,"주소":"미좌표시 별개동 900","통신방식":"LTE","리스트번호":"2"}];
   const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),"fixture");
   const workbook=XLSX.write(book,{bookType:"xlsx",type:"buffer"});
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
@@ -119,6 +119,7 @@ const XLSX = require("xlsx");
   await meterRow.waitFor();
   assert((await meterRow.textContent()).includes("***"));
   assert(!(await meterRow.textContent()).includes(meter));
+  assert.equal(await page.locator("[data-amimap-phone-button]").count(),0);
   await meterRow.dispatchEvent("click");
   await page.waitForFunction(m=>window.__copied.includes(m),meter);
   await page.getByTitle("클릭 시 모뎀MAC 복사").dispatchEvent("click");
@@ -199,6 +200,31 @@ const XLSX = require("xlsx");
    assert.equal(legacyLogins,0);assert.equal(secureWrites,2);assert(logout>=1);
   }
   assert.deepEqual(errors,[]);
+  // Fresh OFF-profile login: synthetic workbook only, never dial.
+  await page.close();
+  account.info="OFF";profileMode="linked";
+  const phonePage=await context.newPage();phonePage.on("pageerror",e=>errors.push(e.message));phonePage.on("dialog",d=>d.accept());
+  await phonePage.goto("http://127.0.0.1:4173");
+  await phonePage.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
+  await phonePage.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+  await phonePage.getByRole("button",{name:"로그인",exact:true}).click();
+  await phonePage.locator("#map").waitFor();
+  const phoneMarker=phonePage.locator('#map [data-fixture-overlay="1"]').filter({hasText:/^1$/}).first();
+  await phoneMarker.waitFor();await phoneMarker.dispatchEvent("click");
+  const phoneButton=phonePage.getByRole("button",{name:"고객에게 전화 걸기"});
+  await phoneButton.waitFor();
+  await phonePage.waitForFunction(p=>document.querySelector('[data-amimap-phone-button="1"]')?.dataset.phone===p,phone);
+  assert.equal(await phoneButton.getAttribute("title"),"전화 걸기: "+phone);
+  if(secure){
+   profileMode="reassigned";
+   const blocked=phonePage.waitForEvent("dialog");
+   await phoneButton.dispatchEvent("click");
+   assert.equal((await blocked).message(),"인증 또는 연락처 조회 권한을 확인할 수 없습니다.");
+   assert.equal(await phoneButton.getAttribute("data-phone"),"");
+   profileMode="linked";
+  }
+  assert.deepEqual(errors,[]);
+  console.log("PASS actual map contact privacy and phone lookup"+(secure?" with changed-profile denial":""));
   console.log("PASS actual "+(secure?"authenticated":"legacy")+" map login, masked clipboard, MAC copy, status writes, no-coordinate list, filter controls and reload");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
