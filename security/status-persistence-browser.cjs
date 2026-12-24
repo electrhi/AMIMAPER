@@ -10,7 +10,8 @@ const XLSX = require("xlsx");
   const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),"fixture");
   const workbook=XLSX.write(book,{bookType:"xlsx",type:"buffer"});
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
-  const writes=[],statuses=new Map();let rejectWrite=true;
+  const writes=[],statuses=new Map(),reads=[];let rejectWrite=true,rejectRead=false;
+  statuses.set("decoy",{meter_id:"decoy",data_file:account.data_file,status:"완료",updated_at:"2026-01-01T00:00:00Z"});
   await context.addInitScript(()=>{
    window.__copied=[];
    Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async t=>{window.__copied.push(t);}}});
@@ -42,10 +43,15 @@ const XLSX = require("xlsx");
     if(req.method()==="POST"){
      if(rejectWrite)return reply(409,{code:"23505",message:"duplicate key value violates unique constraint meters_unique_idx"});
      const body=req.postDataJSON();for(const row of body){assert.equal(row.data_file,account.data_file);assert.equal(row.user_id,account.id);writes.push(row);statuses.set(row.meter_id,row);}
-     return reply(201,body.map(({meter_id})=>({meter_id})));
+     return reply(201,body.map(({meter_id,status,updated_at})=>({meter_id,status,updated_at})));
     }
     assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);
-    return reply(200,[...statuses.values()].map((row,i)=>({...row,id:i+1})));
+    const filter=u.searchParams.get("meter_id");reads.push({filter,gt:u.searchParams.get("id")});
+    if(rejectRead&&filter)return reply(500,{message:"fixture status read failed"});
+    const all=[...statuses.values()].map((row,i)=>({...row,id:i+1})).filter(row=>!filter||filter.slice(4,-1).split(",").map(s=>s.replace(/^"|"$/g,"")).includes(row.meter_id));
+    const after=Number((u.searchParams.get("id")||"gt.0").slice(3));
+    const filtered=all.filter(row=>row.id>after);const batch=filtered.slice(0,1);
+    return route.fulfill({status:200,headers:{...headers,"access-control-expose-headers":"content-range","content-range":batch.length?`0-0/${filtered.length}`:`*/${filtered.length}`},contentType:"application/json",body:JSON.stringify(batch)});
    }
    if(u.pathname.includes("/storage/v1/object/")&&u.pathname.endsWith("/fixture.xlsx"))return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:workbook});
    if(u.pathname.includes("/storage/v1/object/")&&u.pathname.endsWith("/geoCache_fixture.xlsx.json"))return reply(200,{"가상시 테스트동 1":{lat:36,lng:127},"완전히다른주소":{lat:37,lng:128}});
@@ -75,6 +81,14 @@ const XLSX = require("xlsx");
   rejectWrite=false;await done.dispatchEvent("click");
   await page.waitForFunction(()=>!document.querySelector('[data-amimap-info="ON"]'));
   assert(writes.some(r=>r.meter_id===meter&&r.status==="완료"&&r.lat===36));
+  // A coworker changes the persisted state; clicking must use current scoped DB data.
+  const saved=statuses.get(meter);
+  statuses.set(meter,{...saved,status:"불가",updated_at:new Date(Date.now()+1000).toISOString()});
+  await marker.dispatchEvent("click");
+  await page.waitForFunction(()=>Array.from(document.querySelectorAll('#map [data-fixture-overlay="1"]')).some(el=>el.textContent.trim()==="1"&&el.style.background==="red"));
+  await page.locator('[data-amimap-info="ON"]').getByRole("button",{name:"✕",exact:true}).dispatchEvent("click");
+  rejectRead=true;const readDenied=page.waitForEvent("dialog");await marker.dispatchEvent("click");assert.match((await readDenied).message(),/마커 상태를 조회할 수 없습니다/);rejectRead=false;
+  statuses.set(meter,{...saved,updated_at:new Date(Date.now()+2000).toISOString()});
   await page.getByRole("button",{name:"미좌표 1",exact:true}).click();
   await page.getByText("미좌표 목록 (1)",{exact:true}).waitFor();
   assert(await page.getByText(new RegExp(missing)).isVisible());
@@ -107,6 +121,8 @@ const XLSX = require("xlsx");
   await page.getByPlaceholder("아이디를 입력하세요").fill(account.id);
   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await page.getByRole("button",{name:"로그인",exact:true}).click();await verifyPersisted();
+  assert(reads.some(r=>r.gt));assert(reads.some(r=>r.filter?.includes(meter)));assert(!reads.some(r=>r.filter?.includes("decoy")));
+  console.log("PASS capped pagination, scoped marker reads, fresh coworker status, visible read error");
   console.log("PASS status conflict warning and completed/unavailable persistence after reload and relogin");
   assert.deepEqual(errors,[]);
   console.log("PASS actual legacy map login, masked clipboard, MAC copy, status writes, no-coordinate list, filter controls and reload");

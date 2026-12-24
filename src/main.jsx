@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef } from "react";
 import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import { readMeterStatusRows } from "./meter-status.js";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_KEY;
@@ -1992,6 +1993,8 @@ const metersCacheRef = useRef(new Map());
 
 // ✅ fetch 중복/경합 방지용 시퀀스
 const metersFetchSeqRef = useRef(0);
+const meterStatusScopeRef = useRef(null);
+const meterAppliedSeqRef = useRef(new Map());
 
 // 마커 조회/상태 저장 시 users 테이블의 실제 파일 배정을 확인합니다.
 // 파일 배정이 로그인 이후 변경됐다면 오래된 엑셀의 데이터를 잘못 갱신하지 않습니다.
@@ -2018,110 +2021,47 @@ const getVerifiedAssignedDataFile = async () => {
 };
 
 
-const METER_STATUS_PAGE_SIZE = 1000;
 const METER_FILE_QUERY_THRESHOLD = 200;
+const fetchMeterStatusRowsForFile = (dataFile) => readMeterStatusRows(supabase,dataFile);
 
-// data_file 기준 상태를 id 키셋 페이지로 읽어 긴 meter_id IN URL을 피합니다.
-const fetchMeterStatusRowsForFile = async (dataFile) => {
-  const rows = [];
-  let lastId = null;
-  while (true) {
-    let query = supabase
-      .from("meters")
-      .select("id,meter_id,status,updated_at")
-      .eq("data_file", dataFile)
-      .order("id", { ascending: true })
-      .limit(METER_STATUS_PAGE_SIZE);
-    if (lastId !== null) query = query.gt("id", lastId);
-
-    const { data: page, error } = await query;
-    if (error) throw error;
-    if (!page || page.length === 0) break;
-
-    rows.push(...page);
-    const nextId = page[page.length - 1].id;
-    if (nextId === lastId) throw new Error("계기 상태 페이지 조회가 진행되지 않았습니다.");
-    lastId = nextId;
-    if (page.length < METER_STATUS_PAGE_SIZE) break;
+// Merge by meter and timestamp, never discard an unrelated marker request.
+const applyMeterStatusRows = (rows, ids, seq, scope) => {
+  if(!scope || meterStatusScopeRef.current!==scope) throw Error("로그인 세션이 변경되었습니다.");
+  const latest=new Map();
+  const allowed=new Set(ids);
+  for(const row of rows){
+    const id=normalizeMeterId(row.meter_id);
+    if(!allowed.has(id))continue;
+    const old=latest.get(id);
+    if(!old||Date.parse(row.updated_at)>=Date.parse(old.updated_at))latest.set(id,row);
   }
-  return rows;
+  for(const [id,row] of latest){
+    const cached=metersCacheRef.current.get(id);
+    const cachedAt=Date.parse(cached?.updated_at),incomingAt=Date.parse(row.updated_at);
+    const older=Number.isFinite(cachedAt)&&(!Number.isFinite(incomingAt)||cachedAt>incomingAt);
+    const earlier=seq<(meterAppliedSeqRef.current.get(id)||0);
+    if(cached&&(older||(earlier&&!(incomingAt>cachedAt))))latest.set(id,cached);
+    else metersCacheRef.current.set(id,row);
+    meterAppliedSeqRef.current.set(id,Math.max(seq,meterAppliedSeqRef.current.get(id)||0));
+  }
+  const apply=row=>{
+    const next=metersCacheRef.current.get(normalizeMeterId(row.meter_id));
+    return latest.has(normalizeMeterId(row.meter_id))&&next ? {...row,status:normalizeStatusValue(next.status)} : row;
+  };
+  dataRef.current=dataRef.current.map(apply);
+  setData(prev=>meterStatusScopeRef.current===scope?prev.map(apply):prev);
+  updateMarkerColorsByMeterIds(ids,latest);
+  return latest;
 };
 
-// ✅ meters 상태를 "특정 meterIds"만 DB에서 읽어와서 data에 반영
-const fetchMetersStatusByIds = async (meterIds) => {
-  const ids = Array.from(new Set((meterIds || []).map(normalizeMeterId))).filter(Boolean);
-  if (ids.length === 0) return;
-
-  debugCount("[DEBUG][FETCH] meters by ids"); // ✅ 호출 위치/횟수 추적
-
-  const dataFile = currentUser?.data_file;
-  if (!dataFile) return; // ✅ 여기서 한번만 체크
-
-  const seq = ++metersFetchSeqRef.current;
-  const columns = "meter_id,status,updated_at";
-
-  let rows = [];
-  if (ids.length >= METER_FILE_QUERY_THRESHOLD) {
-    try {
-      const allowedIds = new Set(ids);
-      rows = (await fetchMeterStatusRowsForFile(dataFile)).filter(
-        (row) => allowedIds.has(normalizeMeterId(row.meter_id))
-      );
-    } catch (error) {
-      debugError("[ERROR][FETCH] meters by file:", error.message);
-      return;
-    }
-  } else {
-    // 마커 클릭 등의 소량 계기 조회는 기존 방식 유지
-    for (const part of chunkArray(ids, 500)) {
-      const { data: chunkRows, error } = await supabase
-        .from("meters")
-        .select(columns)
-        .eq("data_file", dataFile)
-        .in("meter_id", part);
-      if (error) {
-        debugError("[ERROR][FETCH] meters:", error.message);
-        return;
-      }
-      rows = rows.concat(chunkRows || []);
-    }
-  }
-
-  // 더 최신 요청이 이미 시작됐으면 이번 결과는 버림
-  if (seq !== metersFetchSeqRef.current) return;
-
-  // meter_id별 가장 최신(updated_at)만 남기기
-  const latest = new Map();
-  for (const r of rows) {
-    const id = normalizeMeterId(r.meter_id);
-    const prev = latest.get(id);
-    if (!prev || new Date(r.updated_at) > new Date(prev.updated_at)) latest.set(id, r);
-  }
-
-  // 조회 중 들어온 더 최신 Realtime 상태는 오래된 DB 응답으로 덮지 않습니다.
-  for (const [id, row] of latest.entries()) {
-    const cached = metersCacheRef.current.get(id);
-    const cachedAt = Date.parse(cached?.updated_at);
-    const fetchedAt = Date.parse(row?.updated_at);
-    if (cached && Number.isFinite(cachedAt) && Number.isFinite(fetchedAt) && cachedAt > fetchedAt) {
-      latest.set(id, cached);
-    }
-  }
-
-  // 캐시 업데이트
-  for (const [id, r] of latest.entries()) metersCacheRef.current.set(id, r);
-
-  // data에 status만 반영
-  setData((prev) =>
-    prev.map((row) => {
-      const id = normalizeMeterId(row.meter_id);
-      const m = latest.get(id);
-      return m ? { ...row, status: m.status || row.status } : row;
-    })
-  );
-
-  // ✅ (추가) status만 바뀐 경우: 전체 renderMarkers 말고 해당 마커 색만 업데이트
-  updateMarkerColorsByMeterIds(ids, latest);
+const fetchMetersStatusByIds = async (meterIds, targeted=false) => {
+  const ids=Array.from(new Set((meterIds||[]).map(normalizeMeterId))).filter(Boolean);
+  if(!ids.length)return new Map();
+  const dataFile=currentUser?.data_file, scope=meterStatusScopeRef.current;
+  if(!scope||scope.file!==dataFile)throw Error("할당 파일이 변경되었습니다.");
+  const seq=++metersFetchSeqRef.current;
+  const rows=await readMeterStatusRows(supabase,dataFile,(!targeted&&ids.length>=METER_FILE_QUERY_THRESHOLD)?null:ids);
+  return applyMeterStatusRows(rows,ids,seq,scope);
 };
 
 
@@ -2214,6 +2154,8 @@ const fetchMetersStatusByIds = async (meterIds) => {
     overlayByKeyRef.current.clear();
     meterToKeyRef.current.clear();
     labelByKeyRef.current.clear();
+    meterStatusScopeRef.current=null;
+    meterAppliedSeqRef.current.clear();
     metersCacheRef.current.clear();
     buildingNameCacheRef.current.clear();
 
@@ -2297,6 +2239,10 @@ const fetchMetersStatusByIds = async (meterIds) => {
 
   /** Excel 데이터 로드 **/
   const loadData = async (fileName) => {
+    const scope={file:fileName};
+    meterStatusScopeRef.current=scope;
+    metersCacheRef.current.clear();
+    meterAppliedSeqRef.current.clear();
     try {
       if (!hasUsableDataFile(fileName)) {
         debugLog("[DEBUG][DATA] 📂 사용할 엑셀 파일이 없어 로드를 건너뜀:", fileName);
@@ -2340,6 +2286,7 @@ const rows = (await fetchMeterStatusRowsForFile(fileName)).filter(
   (row) => excelIds.has(normalizeMeterId(row.meter_id))
 );
 
+if(meterStatusScopeRef.current!==scope)throw Error("로그인 세션이 변경되었습니다.");
 const latestMap = {};
 rows.forEach((d) => {
   const key = normalizeMeterId(d.meter_id);
@@ -2347,6 +2294,7 @@ rows.forEach((d) => {
     latestMap[key] = d;
   }
 });
+for(const [id,row] of Object.entries(latestMap))metersCacheRef.current.set(id,row);
 
 
 
@@ -2366,6 +2314,7 @@ rows.forEach((d) => {
       requestFullRender.current();
     } catch (e) {
       debugError("[ERROR][DATA] 엑셀 로드 실패:", e.message);
+      if(meterStatusScopeRef.current===scope)alert("엑셀 또는 작업 상태 조회에 실패했습니다. 다시 로그인해주세요.");
     }
   };
 
@@ -2642,7 +2591,7 @@ rows.forEach((d) => {
   };
 
 /** 최신 상태 가져오기 (DB 읽기 - 필요한 것만) **/
-const fetchLatestStatus = async (meterIds = null) => {
+const fetchLatestStatus = async (meterIds = null, {targeted=false,strict=false}={}) => {
   try {
     debugLog("[DEBUG][SYNC] 🔄 최신 상태 동기화...");
 
@@ -2650,14 +2599,16 @@ const fetchLatestStatus = async (meterIds = null) => {
       ? meterIds.map(normalizeMeterId).filter(Boolean)
       : dataRef.current.map((d) => normalizeMeterId(d.meter_id)).filter(Boolean);
 
-    await fetchMetersStatusByIds(ids);
+    const latest=await fetchMetersStatusByIds(ids,targeted);
 
     // ✅ 기존 최신화 타이밍에 임의 마커도 같이 최신화(실시간 X, 내부 throttling)
     await fetchCustomMarkersFromDB(false);
 
     debugLog("[DEBUG][SYNC] ✅ 최신 상태 반영 완료");
+    return latest;
   } catch (err) {
     debugError("[ERROR][SYNC] 상태 갱신 실패:", err.message);
+    if(strict)throw err;
   }
 };
 
@@ -3407,7 +3358,7 @@ const runSearch = () => {
           // meters 조회에도 로그인 계정의 data_file 조건이 적용됩니다.
           try {
             await getVerifiedAssignedDataFile();
-            await fetchLatestStatus(list.map((row) => row.meter_id));
+            await fetchLatestStatus(list.map((row) => row.meter_id), {targeted:true,strict:true});
           } catch (err) {
             debugError("[ERROR][POPUP] 할당 파일 확인 실패:", err.message);
             alert(`마커 상태를 조회할 수 없습니다: ${err.message}`);
@@ -4264,14 +4215,15 @@ useEffect(() => {
     // ✅ 미좌표(좌표 없는) 항목 상태 변경 전용: "완료/불가"만 처리
   const updateStatusNoCoord = async (meterId, newStatus) => {
     try {
-      if (!currentUser?.data_file) return;
-
+      const scope=meterStatusScopeRef.current;
+      const assignedFile=await getVerifiedAssignedDataFile();
+      if(!scope||scope.file!==assignedFile||meterStatusScopeRef.current!==scope)throw Error("할당 파일이 변경되었습니다.");
       const normId = normalizeMeterId(meterId);
       const row =
         dataRef.current.find((d) => normalizeMeterId(d.meter_id) === normId) || {};
 
       const payload = {
-        data_file: currentUser.data_file,
+        data_file: assignedFile,
         meter_id: normId,
         address: row.address || "",
         status: newStatus,
@@ -4284,17 +4236,11 @@ useEffect(() => {
       const { data: savedRows, error } = await supabase
         .from("meters")
         .upsert([payload], { onConflict: "data_file,meter_id,address" })
-        .select("meter_id");
+        .select("meter_id,status,updated_at");
 
       if (error) throw error;
-      if (!Array.isArray(savedRows) || savedRows.length !== 1) throw Error("저장 확인 실패");
-
-      // ✅ 화면 즉시 반영
-      setData((prev) =>
-        prev.map((r) =>
-          normalizeMeterId(r.meter_id) === normId ? { ...r, status: newStatus } : r
-        )
-      );
+      if (!Array.isArray(savedRows) || savedRows.length !== 1 || normalizeMeterId(savedRows[0].meter_id)!==normId || savedRows[0].status!==newStatus) throw Error("저장 확인 실패");
+      applyMeterStatusRows(savedRows,[normId],++metersFetchSeqRef.current,scope);
     } catch (e) {
       debugError("[ERROR][NOCOORD STATUS] 저장 실패:", e.message);
       alert(e?.code === "23505" ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요." : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.");
@@ -4305,7 +4251,9 @@ useEffect(() => {
   const updateStatus = async (meterIds, newStatus, coords) => {
     try {
       // users.data_file과 일치하는 로그인 세션에서만 해당 파일의 계기를 갱신합니다.
+      const scope=meterStatusScopeRef.current;
       const assignedFile = await getVerifiedAssignedDataFile();
+      if(!scope||scope.file!==assignedFile||meterStatusScopeRef.current!==scope)throw Error("할당 파일이 변경되었습니다.");
       const allowedIds = new Set(dataRef.current.map((row) => normalizeMeterId(row.meter_id)));
       if (meterIds.some((id) => !allowedIds.has(normalizeMeterId(id)))) {
         throw new Error("할당된 엑셀 파일에 없는 계기번호는 수정할 수 없습니다.");
@@ -4338,10 +4286,10 @@ useEffect(() => {
       const { data: savedRows, error: upsertError } = await supabase
   .from("meters")
   .upsert(payload, { onConflict: "data_file,meter_id,address" })
-  .select("meter_id"); // ✅ 응답 최소화
+  .select("meter_id,status,updated_at"); // 저장된 실제 상태 확인
 
 if (upsertError) throw upsertError;
-if (!Array.isArray(savedRows) || savedRows.length !== payload.length) throw Error("저장 확인 실패");
+if (!Array.isArray(savedRows) || savedRows.length !== payload.length || savedRows.some(row=>row.status!==newStatus)) throw Error("저장 확인 실패");
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
       // 위 meters UPSERT가 완료되면 관리자 위치 조회에도 자동 반영되므로
@@ -4349,25 +4297,11 @@ if (!Array.isArray(savedRows) || savedRows.length !== payload.length) throw Erro
 
 debugLog("[DEBUG][STATUS] ✅ DB 업데이트 완료:", payload);
 
-// ✅ 화면 즉시 반영(낙관적 업데이트)
-const idSet = new Set(meterIds.map(normalizeMeterId));
-setData((prev) =>
-  prev.map((r) =>
-    idSet.has(normalizeMeterId(r.meter_id))
-      ? { ...r, status: newStatus }
-      : r
-  )
-);
+// 반영은 요청값이 아니라 서버가 반환한 저장 결과 기준.
+applyMeterStatusRows(savedRows,payload.map(p=>p.meter_id),++metersFetchSeqRef.current,scope);
 
-// ✅ 최신 상태는 "방금 업데이트한 계기들만" 반영 (1번만)
+// ✅ 최신 상태는 "방금 업데이트한 계기들만" 반영
 await fetchLatestStatus(payload.map((p) => p.meter_id));
-
-// ✅ 전체 재렌더 대신 "이번에 바꾼 meterIds가 속한 마커"만 색상 업데이트
-const tmpLatest = new Map(
-  payload.map((p) => [p.meter_id, { status: newStatus }])
-);
-updateMarkerColorsByMeterIds(payload.map((p) => p.meter_id), tmpLatest);
-
 
 // ✅ 선택: 보통은 제거 추천 (data 변경으로 렌더가 다시 일어나는 편)
 // setTimeout(() => renderMarkers(), 0);

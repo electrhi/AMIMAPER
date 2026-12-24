@@ -1,7 +1,7 @@
 name: Status persistence hotfix
 on:
   push:
-    branches: [fix/status-persistence-20261224]
+    branches: [fix/status-persistence-20261224, fix/status-read-20261224]
 permissions:
   contents: read
 jobs:

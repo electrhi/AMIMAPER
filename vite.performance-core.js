@@ -161,7 +161,8 @@ export const amimapCorePerformancePlugin = () => ({
       '',
       '    rebuildMarkerGroupCache(matchedData);',
       '    if (!changed) return;',
-      '    setData(matchedData);',
+      '    // Preserve a status update that arrived while coordinate matching was running.',
+      '    setData(prev => prev.map((row,index) => ({...matchedData[index],...row,lat:matchedData[index]?.lat ?? row.lat,lng:matchedData[index]?.lng ?? row.lng,road_address:matchedData[index]?.road_address ?? row.road_address,building_name:matchedData[index]?.building_name ?? row.building_name})));',
       '    setLayoutVersion((value) => value + 1);',
       '  }, [geoCache, currentUser?.data_file, data.length]);',
     ].join("\n");
@@ -187,7 +188,7 @@ export const amimapCorePerformancePlugin = () => ({
       '      if (!overlay) continue;',
       '      const primaryId = normalizeMeterId(overlay.__meterIds?.[0]);',
       '      if (!primaryId) continue;',
-      '      const row = latestMap?.get(primaryId) || dataByMeterRef.current.get(primaryId) || metersCacheRef.current.get(primaryId);',
+      '      const row = latestMap?.get(primaryId) || metersCacheRef.current.get(primaryId) || dataByMeterRef.current.get(primaryId);',
       '      if (row?.status) setOverlayColor(overlay, row.status);',
       '    }',
       '  };',
@@ -236,7 +237,7 @@ export const amimapCorePerformancePlugin = () => ({
     // 마커 클릭 코드가 이미 계정의 data_file 검증 및 해당 마커만 조회하는
     // 최신 형식이면 기존 동작을 유지합니다. 구형 전체조회 코드만 변환합니다.
     const verifiedScopedPopup =
-      '            await getVerifiedAssignedDataFile();\n            await fetchLatestStatus(list.map((row) => row.meter_id));';
+      '            await getVerifiedAssignedDataFile();\n            await fetchLatestStatus(list.map((row) => row.meter_id), {targeted:true,strict:true});';
     if (!code.includes(verifiedScopedPopup)) {
       code = replaceRequired(
         code,
