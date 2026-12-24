@@ -11,7 +11,8 @@ const XLSX = require("xlsx");
   const book=XLSX.utils.book_new();XLSX.utils.book_append_sheet(book,XLSX.utils.json_to_sheet(rows),"fixture");
   const workbook=XLSX.write(book,{bookType:"xlsx",type:"buffer"});
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
-  const writes=[],statuses=new Map();
+  const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
+  let rejectMarker=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
   const jwt=["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:authUser.id,exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
@@ -28,8 +29,13 @@ const XLSX = require("xlsx");
     setMap(map){this.content?.remove();if(map&&this.content){this.content.dataset.fixtureOverlay="1";map.el.appendChild(this.content);}}
     getContent(){return this.content;}getPosition(){return this.position;}setPosition(p){this.position=p;}
    }
-   class Marker{constructor(o){this.position=o.position;}setMap(){}getPosition(){return this.position;}setPosition(p){this.position=p;}setDraggable(){}}
-   window.kakao={maps:{Map:MapStub,LatLng,CustomOverlay:Overlay,Marker,MapTypeId:{ROADMAP:1,HYBRID:2},event:{addListener(){},removeListener(){}},services:{Status:{OK:"OK"},Geocoder:class{coord2Address(a,b,cb){cb([],"ZERO_RESULT");}addressSearch(a,cb){cb([],"ZERO_RESULT");}}}}};
+   const handlers=new WeakMap();
+   const emit=(target,name,event)=>{for(const fn of handlers.get(target)?.[name]||[])fn(event);};
+   class Marker{constructor(o){this.position=o.position;this.el=document.createElement("button");this.el.textContent="fixture pin";this.el.dataset.fixturePin="1";this.el.addEventListener("click",()=>emit(this,"click"));}setMap(map){this.el.remove();if(map)map.el.appendChild(this.el);}getPosition(){return this.position;}setPosition(p){this.position=p;}setDraggable(){}}
+   const oldMap=MapStub;
+   window.__fixtureMapClick=()=>emit(window.__fixtureMap,"click",{latLng:new LatLng(36.1,127.1)});
+   class InteractiveMap extends oldMap{constructor(el,opts){super(el,opts);window.__fixtureMap=this;}}
+   window.kakao={maps:{Map:InteractiveMap,LatLng,CustomOverlay:Overlay,Marker,MapTypeId:{ROADMAP:1,HYBRID:2},event:{addListener(target,name,fn){const h=handlers.get(target)||{};(h[name]||=[]).push(fn);handlers.set(target,h);},removeListener(target,name,fn){const h=handlers.get(target);if(h?.[name])h[name]=h[name].filter(f=>f!==fn);}},services:{Status:{OK:"OK"},Geocoder:class{coord2Address(a,b,cb){cb([],"ZERO_RESULT");}addressSearch(a,cb){cb([],"ZERO_RESULT");}}}}};
   });
   await context.route("**/*",async route=>{
    const req=route.request(),u=new URL(req.url());
@@ -47,6 +53,14 @@ const XLSX = require("xlsx");
      const {password,...p}=account;
      return reply(200,profileMode==="unlinked"?[]:[{...p,worker_type:profileMode==="admin"?"관리자":p.worker_type}]);
     }
+    if(u.pathname==="/rest/v1/rpc/amimaper_marker_write"||u.pathname==="/rest/v1/rpc/amimaper_marker_delete"){
+     const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);assert.equal(p.created_by,undefined);
+     markerWrites.push({name:u.pathname.split("/").pop(),...p});
+     if(rejectMarker)return reply(403,{code:"42501",message:"Denied"});
+     if(u.pathname.endsWith("_delete"))custom.delete(p.p_id);
+     else custom.set(p.p_id,{id:p.p_id,lat:p.p_lat,lng:p.p_lng,text:p.p_text,updated_at:new Date().toISOString()});
+     return reply(200,[]);
+    }
     if(u.pathname==="/rest/v1/rpc/amimaper_save_status"){
      secureWrites++;const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);
      assert.equal(typeof p.p_no_coord,"boolean");
@@ -59,6 +73,12 @@ const XLSX = require("xlsx");
     if(secure)assert.equal(u.searchParams.get("select"),"info,worker_type");else legacyLogins++;
     if(secure)return reply(200,{info:account.info,worker_type:account.worker_type});
     return reply(200,req.headers().accept?.includes("vnd.pgrst.object")?account:[account]);
+   }
+   if(u.pathname==="/rest/v1/custom_markers"){
+    if(req.method()==="GET"){assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);return reply(200,[...custom.values()]);}
+    assert(!secure,"Direct marker write in authenticated map");
+    if(req.method()==="POST"){const body=req.postDataJSON();const row=Array.isArray(body)?body[0]:body;assert.equal(row.data_file,account.data_file);custom.set(row.id,row);markerWrites.push(row);return reply(201,[{id:row.id}]);}
+    if(req.method()==="DELETE"){custom.delete(u.searchParams.get("id").slice(3));markerWrites.push({deleted:true});return reply(200,[]);}
    }
    if(u.pathname==="/rest/v1/meters"){
     if(req.method()==="POST"){
@@ -113,6 +133,38 @@ const XLSX = require("xlsx");
   await page.waitForTimeout(300);
   assert(writes.some(r=>r.meter_id===missing&&r.status==="완료"&&r.lat===null&&r.lng===null));
   await page.getByRole("button",{name:"닫기",exact:true}).click();
+  // Exercise actual map add/edit/delete handlers, not the isolated RPC panel.
+  const memoOn=page.getByRole("button",{name:"주소ON",exact:true});
+  if(!(await memoOn.isVisible()))await page.getByRole("button",{name:"주소OFF",exact:true}).click();
+  await page.getByRole("button",{name:"➕ 추가",exact:true}).click();
+  await page.evaluate(()=>window.__fixtureMapClick());
+  const pin=page.locator('[data-fixture-pin="1"]');
+  await pin.waitFor();await pin.dispatchEvent("click");
+  await page.getByPlaceholder("예: 누수 의심, 재방문 필요...").fill("fixture memo");
+  await page.getByRole("button",{name:"저장",exact:true}).click();
+  await page.getByText("fixture memo",{exact:true}).waitFor();
+  assert.equal(custom.size,1);
+  await page.getByRole("button",{name:"✕ 추가 취소",exact:true}).click();
+  await memoOn.click();await page.getByText("fixture memo",{exact:true}).waitFor({state:"hidden"});assert.equal(await pin.count(),1);
+  await page.getByRole("button",{name:"주소OFF",exact:true}).click();await page.getByText("fixture memo",{exact:true}).waitFor();
+  await pin.dispatchEvent("click");await page.getByText("임의 마커 편집",{exact:true}).waitFor();
+  await page.getByPlaceholder("텍스트(비우면 라벨 숨김)").fill("fixture edited");
+  await page.getByRole("button",{name:"저장",exact:true}).click();
+  await page.getByText("fixture edited",{exact:true}).waitFor();
+  if(secure){
+   rejectMarker=true;
+   await pin.dispatchEvent("click");await page.getByText("임의 마커 편집",{exact:true}).waitFor();
+   await page.getByPlaceholder("텍스트(비우면 라벨 숨김)").fill("rejected memo");
+   const denied=page.waitForEvent("dialog");await page.getByRole("button",{name:"저장",exact:true}).click();assert.equal((await denied).message(),"임의 마커 수정 실패");
+   assert.equal(await page.getByText("rejected memo",{exact:true}).count(),0);
+   await page.getByText("fixture edited",{exact:true}).waitFor();
+   rejectMarker=false;
+  }
+  await pin.dispatchEvent("click");await page.getByText("임의 마커 편집",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"삭제",exact:true}).click();
+  await pin.waitFor({state:"hidden"});assert.equal(custom.size,0);
+  assert.equal(markerWrites.length,secure?4:3);
+  console.log("PASS actual map custom marker create edit delete and address toggle");
   const on=page.getByRole("button",{name:"주소ON",exact:true}),off=page.getByRole("button",{name:"주소OFF",exact:true});
   if(await off.isVisible())await off.click();
   await on.waitFor();await on.click();await off.waitFor();
