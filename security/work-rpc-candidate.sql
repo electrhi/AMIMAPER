@@ -6,12 +6,12 @@ DO $$ BEGIN
  RAISE EXCEPTION 'Isolated review only'; END IF;
 END $$;
 CREATE FUNCTION amimaper_private.work_actor(p_file text DEFAULT NULL)
-RETURNS public.users LANGUAGE plpgsql STABLE SECURITY DEFINER
+RETURNS public.users LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $$
 DECLARE a public.users;
 BEGIN
  SELECT u.* INTO a FROM public.users u JOIN amimaper_private.auth_links l
- ON l.legacy_user_id=u.id WHERE l.auth_user_id=auth.uid();
+ ON l.legacy_user_id=u.id WHERE l.auth_user_id=auth.uid() FOR SHARE OF u,l;
  IF NOT FOUND OR auth.uid() IS NULL THEN RAISE EXCEPTION 'Forbidden' USING ERRCODE='42501'; END IF;
  IF p_file IS NOT NULL AND (a.data_file IS DISTINCT FROM p_file OR btrim(p_file)='' OR lower(btrim(p_file)) IN ('empty','null','none','-')) THEN
  RAISE EXCEPTION 'Assignment changed' USING ERRCODE='42501'; END IF;

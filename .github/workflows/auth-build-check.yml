@@ -102,3 +102,6 @@ jobs:
             sed '$s/^ROLLBACK;$/COMMIT;/' security/auth-profile-candidate.sql
             cat security/postgres-auth-profile-assert.sql
           } | psql -X -v ON_ERROR_STOP=1
+          test "$(tail -n 1 security/admin-assignment-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-assignment-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-assignment-assert.sql
