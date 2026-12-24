@@ -51,3 +51,4 @@ jobs:
       - run: |
           test "$PGHOST" = 127.0.0.1 && test "$PGDATABASE" = amimaper_fixture
           psql -X -v ON_ERROR_STOP=1 -f security/status-index-fixture.sql
+          psql -X -v ON_ERROR_STOP=1 -f security/status-index-migration-assert.sql
