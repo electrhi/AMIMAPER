@@ -1778,7 +1778,7 @@ const noCoordRows = React.useMemo(() => {
       debugError("[ERROR][CUSTOM] fetch:", error.message);
       return;
     }
-    if (seq !== customMarkersFetchSeqRef.current) return;
+    if (seq !== customMarkersFetchSeqRef.current || (AUTH_MAP_PREVIEW && !secureMapActiveRef.current)) return;
 
     setCustomMarkers(
       (rows || [])
@@ -1871,6 +1871,7 @@ const noCoordRows = React.useMemo(() => {
       updated_at: new Date().toISOString(),
     };
 
+    if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
     await mapWorkRouting.writeMarker(dataFile, payload);
   };
 
@@ -1878,6 +1879,7 @@ const noCoordRows = React.useMemo(() => {
     const dataFile = currentUser?.data_file;
     if (!dataFile || !id) return;
 
+    if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
     await mapWorkRouting.deleteMarker(dataFile, id);
   };
 
@@ -1919,14 +1921,16 @@ const clearSearchTemp = () => {
     const id = genUUID();
     const markerObj = { id, lat: Number(lat), lng: Number(lng), text };
 
-    setCustomMarkers((prev) => [...prev, markerObj]);
+    if (!AUTH_MAP_PREVIEW) setCustomMarkers((prev) => [...prev, markerObj]);
 
     (async () => {
       try {
         await upsertCustomMarkerToDB(markerObj);
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) setCustomMarkers((prev) => [...prev, markerObj]);
         await fetchCustomMarkersFromDB(true);
       } catch (e) {
         debugError("[ERROR][CUSTOM][FROM_SEARCH] insert:", e.message);
+        if (AUTH_MAP_PREVIEW) alert("임의 마커 저장 실패");
       } finally {
         clearSearchTemp();
       }
@@ -4099,19 +4103,26 @@ const openCustomMarkerEditor = (markerObj) => {
     const nextObj = { id, lat: draft.lat, lng: draft.lng, text: nextText };
 
     // ✅ 화면 즉시 반영
-    setCustomMarkers((prev) =>
+    const applyEdit = () => setCustomMarkers((prev) =>
       prev.map((m) =>
         m.id === id ? { ...m, text: nextText, lat: draft.lat, lng: draft.lng }: m
               )
                     );
+    if (!AUTH_MAP_PREVIEW) applyEdit();
 
     // ✅ DB 반영(실시간 X) + 필요 시 강제 최신화
     (async () => {
       try {
         await upsertCustomMarkerToDB(nextObj);
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) applyEdit();
         await fetchCustomMarkersFromDB(true);
       } catch (err) {
         debugError("[ERROR][CUSTOM] update:", err.message);
+        if (AUTH_MAP_PREVIEW) {
+          // Restore the displayed position after a rejected drag/save.
+          try { const pos = new window.kakao.maps.LatLng(current.lat, current.lng); marker.setPosition(pos); label?.setPosition(pos); } catch {}
+          alert("임의 마커 수정 실패");
+        }
       }
     })();
 
@@ -4140,15 +4151,18 @@ const openCustomMarkerEditor = (markerObj) => {
   closeCustomEditOverlay();
 
   // ✅ 화면 즉시 제거
-  setCustomMarkers((prev) => prev.filter((m) => m.id !== targetId));
+  const applyDelete = () => setCustomMarkers((prev) => prev.filter((m) => m.id !== targetId));
+  if (!AUTH_MAP_PREVIEW) applyDelete();
 
   // ✅ DB 삭제 + 필요 시 강제 최신화
   (async () => {
     try {
       await deleteCustomMarkerFromDB(targetId);
+      if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) applyDelete();
       await fetchCustomMarkersFromDB(true);
     } catch (err) {
       debugError("[ERROR][CUSTOM] delete:", err.message);
+      if (AUTH_MAP_PREVIEW) alert("임의 마커 삭제 실패");
     }
   })();
 };
@@ -4359,14 +4373,16 @@ useEffect(() => {
           const markerObj = { id, lat, lng, text };
 
           // ✅ 화면 즉시 반영
-          setCustomMarkers((prev) => [...prev, markerObj]);
+          if (!AUTH_MAP_PREVIEW) setCustomMarkers((prev) => [...prev, markerObj]);
 
           (async () => {
             try {
               await upsertCustomMarkerToDB(markerObj);
+              if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) setCustomMarkers((prev) => [...prev, markerObj]);
               await fetchCustomMarkersFromDB(true);
             } catch (e) {
               debugError("[ERROR][CUSTOM] insert:", e.message);
+              if (AUTH_MAP_PREVIEW) alert("임의 마커 저장 실패");
             } finally {
               cleanupDraftMarker(); // ✅ 임시 마커 제거
             }
@@ -4406,6 +4422,7 @@ useEffect(() => {
         updated_at: new Date().toISOString(),
       };
 
+      if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
       await mapWorkRouting.saveStatus(currentUser.data_file, [payload], newStatus, true);
 
       // ✅ 화면 즉시 반영
@@ -4416,6 +4433,7 @@ useEffect(() => {
       );
     } catch (e) {
       debugError("[ERROR][NOCOORD STATUS] 저장 실패:", e.message);
+      if (AUTH_MAP_PREVIEW) alert("미좌표 상태 저장 실패");
     }
   };
 
@@ -4494,6 +4512,7 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
 
     } catch (e) {
       debugError("[ERROR][STATUS] 저장 실패:", e.message);
+      if (AUTH_MAP_PREVIEW) alert("계기 상태 저장 실패");
     }
   };
 
