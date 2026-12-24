@@ -1542,13 +1542,18 @@ function App() {
   const [previewUser, setPreviewUser] = useState(null);
   const previewBusyRef = useRef(false);
   const secureMapActiveRef = useRef(false);
+  const secureAuthIdRef = useRef(null);
   const secureRestoreAttemptedRef = useRef(false);
   useEffect(() => {
     if (!AUTH_PREVIEW) return;
     try {
       return subscribePreviewSession((event, session) => {
         if (event === "SIGNED_OUT" || !session) setPreviewUser(null);
-        if (AUTH_MAP_PREVIEW && event === "SIGNED_OUT" && secureMapActiveRef.current) window.location.reload();
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current && (event === "SIGNED_OUT" || (session && secureAuthIdRef.current && session.id !== secureAuthIdRef.current))) {
+          secureMapActiveRef.current = false;
+          invalidateExcelCache();
+          window.location.reload();
+        }
       });
     } catch { setPreviewUser(null); }
   }, []);
@@ -2069,8 +2074,15 @@ const metersFetchSeqRef = useRef(0);
 // 파일 배정이 로그인 이후 변경됐다면 오래된 엑셀의 데이터를 잘못 갱신하지 않습니다.
 const getVerifiedAssignedDataFile = async () => {
   if (AUTH_MAP_PREVIEW) {
-    if (!currentUser) throw Error("로그인한 사용자 정보가 없습니다.");
-    return (await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser)).data_file;
+    if (!currentUser || !secureMapActiveRef.current) throw Error("로그인한 사용자 정보가 없습니다.");
+    try {
+      const p = await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser);
+      if (!secureMapActiveRef.current) throw Error("Session closed");
+      return p.data_file;
+    } catch (error) {
+      if (secureMapActiveRef.current) handleLogout();
+      throw error;
+    }
   }
   const userId = String(currentUser?.id ?? "").trim();
   if (!userId) throw new Error("로그인한 사용자 정보가 없습니다.");
@@ -2212,9 +2224,11 @@ const fetchMetersStatusByIds = async (meterIds) => {
     const profile = await verifiedWorkerMapProfile(client);
     // Never carry a cached workbook across authenticated identities.
     invalidateExcelCache();
+    secureAuthIdRef.current = profile.auth_user_id;
     secureMapActiveRef.current = true;
     await loadData(profile.data_file);
     await verifiedWorkerMapProfile(client, profile);
+    if (!secureMapActiveRef.current) throw Error("Session closed");
     setCurrentUser(profile);
     setLoggedIn(true);
   };
@@ -2276,10 +2290,14 @@ const fetchMetersStatusByIds = async (meterIds) => {
   const handleLogout = () => {
     if (AUTH_MAP_PREVIEW) {
       secureMapActiveRef.current = false;
+      secureAuthIdRef.current = null;
+      previewBusyRef.current = true;
+      metersFetchSeqRef.current++;
+      customMarkersFetchSeqRef.current++;
       invalidateExcelCache();
       // Existing synchronous cleanup below removes all map state immediately.
       // Reload after sign-out also clears the phone-support module cache.
-      void signOutPreview().then(() => window.location.reload()).catch(() => alert("인증 로그아웃 실패: 다시 시도해주세요."));
+      void signOutPreview().then(() => window.location.reload()).catch(() => alert("인증 로그아웃 실패: 다시 시도해주세요.")).finally(() => { previewBusyRef.current = false; });
     }
     debugLog("[DEBUG][AUTH] 로그아웃");
 
@@ -2351,6 +2369,25 @@ const fetchMetersStatusByIds = async (meterIds) => {
     setLoggedIn(false);
   };
 
+
+  // Isolated authenticated map: recheck on return and periodically while visible.
+  // Auth event callbacks never await Supabase methods.
+  useEffect(() => {
+    if (!AUTH_MAP_PREVIEW || !loggedIn || !currentUser) return;
+    let disposed = false, pending = false;
+    const verify = async () => {
+      if (disposed || pending || !secureMapActiveRef.current || document.visibilityState === "hidden") return;
+      pending = true;
+      try { await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser); }
+      catch {
+        if (!disposed && secureMapActiveRef.current) handleLogout();
+      } finally { pending = false; }
+    };
+    window.addEventListener("focus", verify);
+    document.addEventListener("visibilitychange", verify);
+    const timer = window.setInterval(verify, 60000);
+    return () => { disposed = true; window.clearInterval(timer); window.removeEventListener("focus", verify); document.removeEventListener("visibilitychange", verify); };
+  }, [loggedIn, currentUser]);
 
   /** 🔐 앱 시작 시 자동 로그인 시도 **/
   useEffect(() => {
@@ -3550,6 +3587,7 @@ const runSearch = () => {
             .select("info,worker_type")
             .eq("id", currentUser?.id || "")
             .maybeSingle();
+          if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
           const popupPrivacyOn =
             !!popupPrivacyError ||
             !popupPrivacyRow ||
@@ -4424,6 +4462,7 @@ useEffect(() => {
 
       if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
       await mapWorkRouting.saveStatus(currentUser.data_file, [payload], newStatus, true);
+      if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // ✅ 화면 즉시 반영
       setData((prev) =>
@@ -4472,6 +4511,7 @@ useEffect(() => {
       });
 
       await mapWorkRouting.saveStatus(assignedFile, payload, newStatus, false);
+      if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
       // 위 meters UPSERT가 완료되면 관리자 위치 조회에도 자동 반영되므로
