@@ -87,3 +87,10 @@ jobs:
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-invalidation-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/storage-invalidation-check.sql
           python3 security/postgres-concurrency-check.py
+          test "$(tail -n 1 security/auth-profile-candidate.sql)" = 'ROLLBACK;'
+          {
+            echo "CREATE TEMP TABLE saved_links AS SELECT * FROM amimaper_private.auth_links; DELETE FROM amimaper_private.auth_links;"
+            echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"
+            sed '$s/^ROLLBACK;$/COMMIT;/' security/auth-profile-candidate.sql
+            cat security/postgres-auth-profile-assert.sql
+          } | psql -X -v ON_ERROR_STOP=1
