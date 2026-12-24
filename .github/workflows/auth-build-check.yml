@@ -111,3 +111,6 @@ jobs:
           test "$(tail -n 1 security/admin-assignment-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-assignment-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-assignment-assert.sql
+          test "$(tail -n 1 security/admin-profile-edit-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-profile-edit-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-profile-edit-assert.sql

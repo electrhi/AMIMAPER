@@ -560,9 +560,10 @@ function AdminPage({ currentUser, onBack }) {
   }, []);
 
   const openEdit = (row) => {
-    if (readOnly) return;
+    if (readOnly && (!assignmentReady || assignmentBusyRef.current)) return;
     setEditing({
       originalId: row.id,
+      originalProfile: readOnly ? {worker_type:row.worker_type,can_view_others:row.can_view_others??null,Group:row.Group??null,category:row.category??null} : null,
       id: row.id ?? "",
       password: row.password ?? "",
       data_file: row.data_file ?? "",
@@ -574,7 +575,17 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const saveUser = async () => {
-    if (readOnly) return;
+    if(readOnly){
+      if(!editing?.originalId||!assignmentReady||assignmentBusyRef.current)return;
+      const parseNumber=v=>{if(v===""||v==null)return null;const n=Number(v);if(!Number.isSafeInteger(n))throw Error("Invalid number");return n;};
+      assignmentBusyRef.current=true;setAssignmentBusy(true);setSavingUserId(editing.originalId);
+      try {
+        await assignmentApi.editProfile(editing.originalId,editing.originalProfile,{worker_type:editing.worker_type,can_view_others:!!editing.can_view_others,Group:parseNumber(editing.Group),category:parseNumber(editing.category)});
+        setEditing(null);setAssignmentMessage("사용자 정보 수정 완료");await fetchUsers();
+      } catch {setEditing(null);setAssignmentReady(false);setAssignmentMessage("사용자 정보 수정 실패 · 인증 및 최신 정보를 확인하세요.");await fetchUsers();}
+      finally {setSavingUserId(null);assignmentBusyRef.current=false;setAssignmentBusy(false);}
+      return;
+    }
     if (!editing?.originalId) return;
 
     const nextId = String(editing.id ?? "").trim();
@@ -888,7 +899,7 @@ function AdminPage({ currentUser, onBack }) {
                 관리자 페이지
               </div>
               {readOnly && <div style={{marginTop:12,display:"grid",gap:8}}>
-                <p>신규 인증 관리자 테스트 · 계정 수정 및 업로드 제한</p>
+                <p>신규 인증 관리자 테스트 · ID·비밀번호 변경 및 업로드 제한</p>
                 <p role="status">{assignmentMessage}</p>
                 {!assignmentReady && <>
                   <button type="button" disabled={assignmentBusy} onClick={refreshAssignmentMfa}>파일 배정 인증 확인</button>
@@ -1224,7 +1235,7 @@ function AdminPage({ currentUser, onBack }) {
                           <div style={{ fontWeight: 900, fontSize: 16, color: "#0f172a" }}>{row.id}</div>
                           <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>{row.worker_type || USER_ROLE.MODEM}</div>
                         </div>
-                        <button disabled={readOnly} onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
+                        <button disabled={readOnly && (!assignmentReady || assignmentBusy)} onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
                           상세 편집
                         </button>
                       </div>
@@ -1409,7 +1420,7 @@ function AdminPage({ currentUser, onBack }) {
               <div>
                 <div style={{ fontSize: 22, fontWeight: 900, color: "#0f172a" }}>사용자 편집</div>
                 <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
-                  역할, 권역, 조, 파일배정 정보를 수정할 수 있습니다.
+                  {readOnly ? "역할, 조회권한, 권역, 조를 수정할 수 있습니다. 파일 배정은 목록에서 변경하세요." : "역할, 권역, 조, 파일배정 정보를 수정할 수 있습니다."}
                 </div>
               </div>
               <button onClick={() => setEditing(null)} style={{ ...ghostButton, padding: "8px 10px" }}>닫기</button>
@@ -1419,20 +1430,21 @@ function AdminPage({ currentUser, onBack }) {
               <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>아이디</span>
                 <input
+                  disabled={readOnly}
                   value={editing.id}
                   onChange={(e) => setEditing((prev) => ({ ...prev, id: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
                 />
               </label>
 
-              <label style={{ display: "grid", gap: 6 }}>
+              {!readOnly && <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>비밀번호</span>
                 <input
                   value={editing.password}
                   onChange={(e) => setEditing((prev) => ({ ...prev, password: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
                 />
-              </label>
+              </label>}
 
               <div style={{ display: "grid", gridTemplateColumns: isMobileAdmin ? "1fr" : "1fr 1fr", gap: 12 }}>
                 <label style={{ display: "grid", gap: 6 }}>
@@ -1489,6 +1501,7 @@ function AdminPage({ currentUser, onBack }) {
               <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>파일 배정</span>
                 <select
+                  disabled={readOnly}
                   value={editing.data_file || "EMPTY"}
                   onChange={(e) => setEditing((prev) => ({ ...prev, data_file: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1509,7 +1522,7 @@ function AdminPage({ currentUser, onBack }) {
               </button>
               <button
                 onClick={saveUser}
-                disabled={savingUserId === editing.originalId}
+                disabled={savingUserId === editing.originalId || (readOnly && (!assignmentReady || assignmentBusy))}
                 style={{
                   ...primaryButton,
                   width: isMobileAdmin ? "100%" : 140,

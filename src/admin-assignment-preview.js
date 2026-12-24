@@ -33,5 +33,15 @@ export function createAdminAssignmentPreview(client,expected){
   await verify();
   return data;
  }
- return {factors,unlock,assign,async ready(){await verify();return await assurance()==="aal2";}};
+ async function editProfile(target,previous,next){
+  await verify();
+  if(await assurance()!=="aal2")throw Error("MFA required");
+  const keys=["worker_type","can_view_others","Group","category"];
+  const pick=p=>Object.fromEntries(keys.map(k=>[k,p[k]??null]));
+  const {data,error}=await client.rpc("amimaper_admin_edit_profile",{p_target:target,p_expected:pick(previous),p_next:pick(next)});
+  if(error)throw error;
+  if(!data||keys.some(k=>data[k]!==next[k]))throw Error("Unexpected profile result");
+  await verify();return data;
+ }
+ return {factors,unlock,assign,editProfile,async ready(){await verify();return await assurance()==="aal2";}};
 }

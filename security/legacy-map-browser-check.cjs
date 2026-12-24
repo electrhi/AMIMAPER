@@ -13,6 +13,7 @@ const XLSX = require("xlsx");
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
   const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
   let rejectStatus=true,emptyStatus=false;
+  let managedProfile={worker_type:"모뎀작업자",can_view_others:false,Group:1,category:2},profileEdits=0;
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
@@ -63,6 +64,11 @@ const XLSX = require("xlsx");
      const {password,...p}=account;
      return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="adminReadOnly"?"":profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:["admin","adminReadOnly"].includes(profileMode)?"관리자":p.worker_type}]);
     }
+    if(u.pathname==="/rest/v1/rpc/amimaper_admin_edit_profile"){
+     assert.equal(adminAal,"aal2");assert.equal(profileMode,"adminReadOnly");
+     const p=req.postDataJSON();assert.equal(p.p_target,"fixture-managed-worker");assert.deepEqual(p.p_expected,managedProfile);assert.deepEqual(Object.keys(p.p_next).sort(),["Group","can_view_others","category","worker_type"].sort());
+     managedProfile=p.p_next;profileEdits++;return reply(200,managedProfile);
+    }
     if(u.pathname==="/rest/v1/rpc/amimaper_admin_assign_file"){
      assert.equal(profileMode,"adminReadOnly");assert.equal(adminAal,"aal2");assignmentCalls++;
      const p=req.postDataJSON();assert.equal(p.p_target,"fixture-managed-worker");assert.equal(p.p_expected,managedFile);
@@ -94,7 +100,7 @@ const XLSX = require("xlsx");
    if(u.pathname==="/rest/v1/users"){
     if(secure && profileMode==="adminReadOnly"){
      assert.equal(req.method(),"GET");assert.equal(u.searchParams.get("select"),"id,data_file,can_view_others,Group,category,worker_type,info");
-     return reply(200,[{id:"fixture-managed-worker",worker_type:"모뎀작업자",data_file:managedFile}]);
+     return reply(200,[{id:"fixture-managed-worker",...managedProfile,data_file:managedFile}]);
     }
     assert.equal(u.searchParams.get("id"),"eq."+account.id);
     if(secure)assert.equal(u.searchParams.get("select"),"info,worker_type");else legacyLogins++;
@@ -305,6 +311,16 @@ const XLSX = require("xlsx");
    await adminPage.getByLabel("MFA 인증 코드").fill("123456");
    await adminPage.getByRole("button",{name:"파일 배정 MFA 인증"}).click();
    await adminPage.getByText("파일 배정 인증 완료",{exact:true}).waitFor();
+   await adminPage.getByRole("button",{name:"상세 편집"}).click();
+   await adminPage.getByText("사용자 편집",{exact:true}).waitFor();
+   assert(await adminPage.getByLabel("아이디",{exact:true}).isDisabled());
+   assert.equal(await adminPage.getByLabel("비밀번호",{exact:true}).count(),0);
+   await adminPage.getByLabel("역할",{exact:true}).selectOption("계기작업자");
+   await adminPage.getByLabel("조",{exact:true}).fill("7");
+   await adminPage.getByRole("button",{name:"저장",exact:true}).click();
+   await adminPage.getByText("사용자 정보 수정 완료",{exact:true}).waitFor();
+   assert.equal(profileEdits,1);assert.equal(managedProfile.Group,7);assert.equal(managedProfile.worker_type,"계기작업자");
+   console.log("PASS actual administrator profile edit without password or ID write");
    await assignment.selectOption("EMPTY");
    await adminPage.getByText("파일 배정 완료",{exact:true}).waitFor();
    assert.equal(managedFile,"");assert.equal(assignmentCalls,1);
