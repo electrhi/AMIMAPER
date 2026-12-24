@@ -34,3 +34,13 @@ export function createAuthMapProfile(client) {
  }
  return {profile,download,read};
 }
+
+// Actual map preview is intentionally limited to supported explicit worker roles.
+export async function verifiedWorkerMapProfile(client, expected=null) {
+ const p=await createAuthMapProfile(client).profile();
+ if(!["계기작업자","모뎀작업자","개통"].includes(p.worker_type))throw Error("Worker role not supported in isolated map preview");
+ if(p.worker_type==="개통" && (p.can_view_others===true || String(p.can_view_others).toLowerCase()==="y"))throw Error("Ambiguous legacy role");
+ if(/^(empty|null|none|-)$/i.test(p.data_file.trim()))throw Error("Assigned file required");
+ if(expected&&(p.id!==expected.id||p.data_file!==expected.data_file||p.worker_type!==expected.worker_type))throw Error("Profile changed; sign in again");
+ return p;
+}
