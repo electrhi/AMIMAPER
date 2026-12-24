@@ -1,7 +1,14 @@
+import {createWorkUiRouting} from "./work-ui-routing.js";
 import React, { useEffect, useState, useRef } from "react";
 import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import AuthPreviewPanel from "./auth-preview-panel.jsx";
+import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
+import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
+import { invalidateExcelCache } from "./excel-cache.js";
+const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_KEY;
@@ -313,6 +320,40 @@ const isAssignableExcelFileName = (name) => {
 };
 
 function AdminPage({ currentUser, onBack }) {
+  const readOnly = AUTH_MAP_PREVIEW;
+  const verifyAdmin = async () => {
+    if (!readOnly) return;
+    const p=await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+    if(p.worker_type!=="관리자")throw Error("관리자 권한이 필요합니다.");
+  };
+  const assignmentApi = readOnly ? createAdminAssignmentPreview(getWorkPreviewClient(),currentUser) : null;
+  const [assignmentReady,setAssignmentReady] = useState(false);
+  const [mfaFactors,setMfaFactors] = useState([]);
+  const [mfaFactor,setMfaFactor] = useState("");
+  const [mfaCode,setMfaCode] = useState("");
+  const [assignmentMessage,setAssignmentMessage] = useState("");
+  const [assignmentBusy,setAssignmentBusy] = useState(false);
+  const assignmentBusyRef = useRef(false);
+  const refreshAssignmentMfa = async () => {
+    if(!readOnly)return;
+    if(assignmentBusyRef.current)return;
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    setAssignmentReady(false);setMfaFactors([]);setMfaFactor("");setMfaCode("");
+    try {
+      if(await assignmentApi.ready()){setAssignmentReady(true);setAssignmentMessage("파일 배정 인증 완료");return;}
+      const factors=await assignmentApi.factors();setMfaFactors(factors);setMfaFactor(factors[0]?.id||"");
+      setAssignmentMessage(factors.length?"인증 앱의 6자리 코드를 입력하세요.":"등록된 인증 앱이 없습니다. 관리자 MFA 등록이 필요합니다.");
+    } catch {setAssignmentMessage("관리자 인증 상태를 확인할 수 없습니다.");}
+    finally {assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
+  useEffect(()=>{if(readOnly)void refreshAssignmentMfa();},[currentUser]);
+  const unlockAssignment = async () => {
+    if(assignmentBusyRef.current)return;
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    try {await assignmentApi.unlock(mfaFactor,mfaCode);setAssignmentReady(true);setAssignmentMessage("파일 배정 인증 완료");}
+    catch {setAssignmentReady(false);setAssignmentMessage("MFA 인증 실패");}
+    finally {setMfaCode("");assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
   const [users, setUsers] = useState([]);
   const [files, setFiles] = useState([]);
   const [loadingUsers, setLoadingUsers] = useState(false);
@@ -413,13 +454,15 @@ function AdminPage({ currentUser, onBack }) {
   const fetchUsers = async () => {
     setLoadingUsers(true);
     try {
+      await verifyAdmin();
       const { data, error } = await supabase
         .from("users")
-        .select("*")
+        .select(readOnly ? "id,data_file,can_view_others,Group,category,worker_type,info" : "*")
         .neq("worker_type", "관리자")
         .order("id", { ascending: true });
 
       if (error) throw error;
+      await verifyAdmin();
       setUsers(data || []);
     } catch (err) {
       debugError("[ADMIN][USERS] fetch 실패:", err.message);
@@ -432,6 +475,7 @@ function AdminPage({ currentUser, onBack }) {
   const fetchFiles = async () => {
     setLoadingFiles(true);
     try {
+      await verifyAdmin();
       const [metaRes, storageRes] = await Promise.all([
         supabase
           .from("excel_files")
@@ -450,6 +494,7 @@ function AdminPage({ currentUser, onBack }) {
       }
       if (storageRes.error) throw storageRes.error;
 
+      await verifyAdmin();
       const metaRows = metaRes.data || [];
       const storageRows = storageRes.data || [];
 
@@ -515,8 +560,10 @@ function AdminPage({ currentUser, onBack }) {
   }, []);
 
   const openEdit = (row) => {
+    if (readOnly && (!assignmentReady || assignmentBusyRef.current)) return;
     setEditing({
       originalId: row.id,
+      originalProfile: readOnly ? {worker_type:row.worker_type,can_view_others:row.can_view_others??null,Group:row.Group??null,category:row.category??null} : null,
       id: row.id ?? "",
       password: row.password ?? "",
       data_file: row.data_file ?? "",
@@ -528,6 +575,17 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const saveUser = async () => {
+    if(readOnly){
+      if(!editing?.originalId||!assignmentReady||assignmentBusyRef.current)return;
+      const parseNumber=v=>{if(v===""||v==null)return null;const n=Number(v);if(!Number.isSafeInteger(n))throw Error("Invalid number");return n;};
+      assignmentBusyRef.current=true;setAssignmentBusy(true);setSavingUserId(editing.originalId);
+      try {
+        await assignmentApi.editProfile(editing.originalId,editing.originalProfile,{worker_type:editing.worker_type,can_view_others:!!editing.can_view_others,Group:parseNumber(editing.Group),category:parseNumber(editing.category)});
+        setEditing(null);setAssignmentMessage("사용자 정보 수정 완료");await fetchUsers();
+      } catch {setEditing(null);setAssignmentReady(false);setAssignmentMessage("사용자 정보 수정 실패 · 인증 및 최신 정보를 확인하세요.");await fetchUsers();}
+      finally {setSavingUserId(null);assignmentBusyRef.current=false;setAssignmentBusy(false);}
+      return;
+    }
     if (!editing?.originalId) return;
 
     const nextId = String(editing.id ?? "").trim();
@@ -573,6 +631,17 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const assignFileQuickly = async (userId, fileName) => {
+    if(readOnly){
+      if(!assignmentReady||assignmentBusyRef.current)return;
+      const row=users.find(u=>u.id===userId);if(!row)return;
+      assignmentBusyRef.current=true;setAssignmentBusy(true);
+      try {
+        await assignmentApi.assign(userId,row.data_file??null,normalizeAssignedFileValue(fileName));
+        setAssignmentMessage("파일 배정 완료");await fetchUsers();
+      } catch {setAssignmentReady(false);setMfaCode("");setAssignmentMessage("파일 배정 실패 · 인증 및 최신 배정 상태를 확인하세요.");await fetchUsers();}
+      finally {assignmentBusyRef.current=false;setAssignmentBusy(false);}
+      return;
+    }
     try {
       const { error } = await supabase
         .from("users")
@@ -634,6 +703,7 @@ function AdminPage({ currentUser, onBack }) {
   };
 
   const handleUpload = async () => {
+    if (readOnly) return;
     if (!selectedFile) {
       alert("업로드할 엑셀 파일을 선택해주세요.");
       return;
@@ -828,6 +898,18 @@ function AdminPage({ currentUser, onBack }) {
               <div style={{ fontSize: isMobileAdmin ? 26 : 32, fontWeight: 900, letterSpacing: "-0.03em" }}>
                 관리자 페이지
               </div>
+              {readOnly && <div style={{marginTop:12,display:"grid",gap:8}}>
+                <p>신규 인증 관리자 테스트 · ID·비밀번호 변경 및 업로드 제한</p>
+                <p role="status">{assignmentMessage}</p>
+                {!assignmentReady && <>
+                  <button type="button" disabled={assignmentBusy} onClick={refreshAssignmentMfa}>파일 배정 인증 확인</button>
+                  {mfaFactors.length>0 && <>
+                    <select aria-label="관리자 인증 앱" value={mfaFactor} onChange={e=>setMfaFactor(e.target.value)}>{mfaFactors.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select>
+                    <input aria-label="MFA 인증 코드" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={mfaCode} onChange={e=>setMfaCode(e.target.value.replace(/[^0-9]/g,""))}/>
+                    <button type="button" disabled={assignmentBusy||mfaCode.length!==6||!mfaFactor} onClick={unlockAssignment}>파일 배정 MFA 인증</button>
+                  </>}
+                </>}
+              </div>}
               <div
                 style={{
                   marginTop: 10,
@@ -978,6 +1060,7 @@ function AdminPage({ currentUser, onBack }) {
                 </div>
                 <input
                   id="admin-upload-input"
+                  disabled={readOnly}
                   type="file"
                   accept=".xlsx"
                   onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
@@ -985,7 +1068,7 @@ function AdminPage({ currentUser, onBack }) {
                 />
               </label>
 
-              <button onClick={handleUpload} disabled={uploading} style={primaryButton}>
+              <button onClick={handleUpload} disabled={readOnly || uploading} style={primaryButton}>
                 {uploading ? "업로드 처리 중..." : "엑셀 업로드 시작"}
               </button>
             </div>
@@ -1152,7 +1235,7 @@ function AdminPage({ currentUser, onBack }) {
                           <div style={{ fontWeight: 900, fontSize: 16, color: "#0f172a" }}>{row.id}</div>
                           <div style={{ marginTop: 4, fontSize: 12, color: "#64748b" }}>{row.worker_type || USER_ROLE.MODEM}</div>
                         </div>
-                        <button onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
+                        <button disabled={readOnly && (!assignmentReady || assignmentBusy)} onClick={() => openEdit(row)} style={{ ...ghostButton, padding: "9px 12px" }}>
                           상세 편집
                         </button>
                       </div>
@@ -1186,6 +1269,8 @@ function AdminPage({ currentUser, onBack }) {
 
                       <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>파일배정</div>
                       <select
+                        disabled={readOnly && (!assignmentReady || assignmentBusy || loadingUsers)}
+                        aria-label={readOnly ? `파일 배정 ${row.id}` : undefined}
                         value={row.data_file || "EMPTY"}
                         onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                         style={{
@@ -1265,7 +1350,9 @@ function AdminPage({ currentUser, onBack }) {
                             onClick={(e) => e.stopPropagation()}
                           >
                             <select
-                              value={row.data_file || "EMPTY"}
+                              disabled={readOnly && (!assignmentReady || assignmentBusy || loadingUsers)}
+                        aria-label={readOnly ? `파일 배정 ${row.id}` : undefined}
+                        value={row.data_file || "EMPTY"}
                               onChange={(e) => assignFileQuickly(row.id, e.target.value)}
                               style={{
                                 width: 240,
@@ -1333,7 +1420,7 @@ function AdminPage({ currentUser, onBack }) {
               <div>
                 <div style={{ fontSize: 22, fontWeight: 900, color: "#0f172a" }}>사용자 편집</div>
                 <div style={{ fontSize: 12, color: "#64748b", marginTop: 4 }}>
-                  역할, 권역, 조, 파일배정 정보를 수정할 수 있습니다.
+                  {readOnly ? "역할, 조회권한, 권역, 조를 수정할 수 있습니다. 파일 배정은 목록에서 변경하세요." : "역할, 권역, 조, 파일배정 정보를 수정할 수 있습니다."}
                 </div>
               </div>
               <button onClick={() => setEditing(null)} style={{ ...ghostButton, padding: "8px 10px" }}>닫기</button>
@@ -1343,25 +1430,27 @@ function AdminPage({ currentUser, onBack }) {
               <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>아이디</span>
                 <input
+                  disabled={readOnly}
                   value={editing.id}
                   onChange={(e) => setEditing((prev) => ({ ...prev, id: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
                 />
               </label>
 
-              <label style={{ display: "grid", gap: 6 }}>
+              {!readOnly && <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>비밀번호</span>
                 <input
                   value={editing.password}
                   onChange={(e) => setEditing((prev) => ({ ...prev, password: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
                 />
-              </label>
+              </label>}
 
               <div style={{ display: "grid", gridTemplateColumns: isMobileAdmin ? "1fr" : "1fr 1fr", gap: 12 }}>
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>역할</span>
                   <select
+                    aria-label="역할"
                     value={editing.worker_type}
                     onChange={(e) => setEditing((prev) => ({ ...prev, worker_type: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1375,6 +1464,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>조회권한</span>
                   <select
+                    aria-label="조회권한"
                     value={editing.can_view_others ? "true" : "false"}
                     onChange={(e) =>
                       setEditing((prev) => ({
@@ -1394,6 +1484,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>권역</span>
                   <input
+                    aria-label="권역"
                     value={editing.category}
                     onChange={(e) => setEditing((prev) => ({ ...prev, category: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1403,6 +1494,7 @@ function AdminPage({ currentUser, onBack }) {
                 <label style={{ display: "grid", gap: 6 }}>
                   <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>조</span>
                   <input
+                    aria-label="조"
                     value={editing.Group}
                     onChange={(e) => setEditing((prev) => ({ ...prev, Group: e.target.value }))}
                     style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1413,6 +1505,7 @@ function AdminPage({ currentUser, onBack }) {
               <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>파일 배정</span>
                 <select
+                  disabled={readOnly}
                   value={editing.data_file || "EMPTY"}
                   onChange={(e) => setEditing((prev) => ({ ...prev, data_file: e.target.value }))}
                   style={{ padding: "12px 13px", borderRadius: 12, border: "1px solid rgba(148,163,184,0.28)", background: "white" }}
@@ -1433,7 +1526,7 @@ function AdminPage({ currentUser, onBack }) {
               </button>
               <button
                 onClick={saveUser}
-                disabled={savingUserId === editing.originalId}
+                disabled={savingUserId === editing.originalId || (readOnly && (!assignmentReady || assignmentBusy))}
                 style={{
                   ...primaryButton,
                   width: isMobileAdmin ? "100%" : 140,
@@ -1533,6 +1626,24 @@ function App() {
   const [user, setUser] = useState("");
   const [password, setPassword] = useState("");
   const [loggedIn, setLoggedIn] = useState(false);
+  const [previewUser, setPreviewUser] = useState(null);
+  const previewBusyRef = useRef(false);
+  const secureMapActiveRef = useRef(false);
+  const secureAuthIdRef = useRef(null);
+  const secureRestoreAttemptedRef = useRef(false);
+  useEffect(() => {
+    if (!AUTH_PREVIEW) return;
+    try {
+      return subscribePreviewSession((event, session) => {
+        if (event === "SIGNED_OUT" || !session) setPreviewUser(null);
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current && (event === "SIGNED_OUT" || (session && secureAuthIdRef.current && session.id !== secureAuthIdRef.current))) {
+          secureMapActiveRef.current = false;
+          invalidateExcelCache();
+          window.location.reload();
+        }
+      });
+    } catch { setPreviewUser(null); }
+  }, []);
   const [screen, setScreen] = useState("map");
   const [data, setData] = useState([]);
   const [map, setMap] = useState(null);
@@ -1759,7 +1870,7 @@ const noCoordRows = React.useMemo(() => {
       debugError("[ERROR][CUSTOM] fetch:", error.message);
       return;
     }
-    if (seq !== customMarkersFetchSeqRef.current) return;
+    if (seq !== customMarkersFetchSeqRef.current || (AUTH_MAP_PREVIEW && !secureMapActiveRef.current)) return;
 
     setCustomMarkers(
       (rows || [])
@@ -1778,6 +1889,67 @@ const noCoordRows = React.useMemo(() => {
     );
   };
 
+  // Legacy map remains isolated from the authenticated preview until read policies are integrated.
+  const mapWorkRouting = createWorkUiRouting({enabled:AUTH_MAP_PREVIEW,client:AUTH_MAP_PREVIEW?getWorkPreviewClient():undefined,legacy:{
+    async saveStatus(file,rows) {
+      const {data,error}=await supabase.from("meters").upsert(rows,{onConflict:"data_file,meter_id,address"}).select("meter_id");
+      if(error)throw error;
+      return data;
+    },
+    async writeMarker(file,marker) {
+      const {error}=await supabase.from("custom_markers").upsert(marker).select("id");
+      if(error)throw error;
+    },
+    async adminLocations() {
+  // 1) users 테이블에서 worker_type 이 입력된 일반사용자만 추림
+  const { data: userRows, error: userError } = await supabase
+    .from("users")
+    .select("id,data_file,worker_type");
+
+  if (userError) {
+    debugError("[ERROR][OTHERS] users:", userError.message);
+    return null;
+  }
+
+  const workerTypeByUser = new Map();
+  const allowedUserIds = new Set(
+    (userRows || [])
+      .filter((u) => {
+        const workerType = String(u?.worker_type ?? "").trim();
+        if (!workerType || workerType.toUpperCase() === "NULL") return false;
+        return workerType !== USER_ROLE.ADMIN;
+      })
+      .map((u) => {
+        const uid = String(u.id);
+        workerTypeByUser.set(uid, String(u?.worker_type ?? "").trim());
+        return uid;
+      })
+  );
+
+  debugLog("[DEBUG][OTHERS] worker_type users:", allowedUserIds.size);
+
+  // 2) 마지막 위치 조회
+  const { data: rows, error } = await supabase
+    .from("user_last_locations")
+    .select("user_id,data_file,address,lat,lng,status,updated_at")
+    .not("user_id", "is", null)
+    .order("updated_at", { ascending: false })
+    .limit(5000);
+
+  if (error) {
+    debugError("[ERROR][OTHERS] user_last_locations:", error.message);
+    return null;
+  }
+
+
+      return {rows,allowedUserIds,workerTypeByUser};
+    },
+    async deleteMarker(file,id) {
+      const {error}=await supabase.from("custom_markers").delete().eq("data_file",file).eq("id",id);
+      if(error)throw error;
+    }
+  }});
+
   const upsertCustomMarkerToDB = async (m) => {
     const dataFile = currentUser?.data_file;
     if (!dataFile || !m?.id) return;
@@ -1792,25 +1964,16 @@ const noCoordRows = React.useMemo(() => {
       updated_at: new Date().toISOString(),
     };
 
-    const { error } = await supabase
-      .from("custom_markers")
-      .upsert(payload)
-      .select("id");
-
-    if (error) throw error;
+    if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
+    await mapWorkRouting.writeMarker(dataFile, payload);
   };
 
   const deleteCustomMarkerFromDB = async (id) => {
     const dataFile = currentUser?.data_file;
     if (!dataFile || !id) return;
 
-    const { error } = await supabase
-      .from("custom_markers")
-      .delete()
-      .eq("data_file", dataFile)
-      .eq("id", id);
-
-    if (error) throw error;
+    if (AUTH_MAP_PREVIEW) await getVerifiedAssignedDataFile();
+    await mapWorkRouting.deleteMarker(dataFile, id);
   };
 
 
@@ -1851,14 +2014,16 @@ const clearSearchTemp = () => {
     const id = genUUID();
     const markerObj = { id, lat: Number(lat), lng: Number(lng), text };
 
-    setCustomMarkers((prev) => [...prev, markerObj]);
+    if (!AUTH_MAP_PREVIEW) setCustomMarkers((prev) => [...prev, markerObj]);
 
     (async () => {
       try {
         await upsertCustomMarkerToDB(markerObj);
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) setCustomMarkers((prev) => [...prev, markerObj]);
         await fetchCustomMarkersFromDB(true);
       } catch (e) {
         debugError("[ERROR][CUSTOM][FROM_SEARCH] insert:", e.message);
+        if (AUTH_MAP_PREVIEW) alert("임의 마커 저장 실패");
       } finally {
         clearSearchTemp();
       }
@@ -1996,6 +2161,17 @@ const metersFetchSeqRef = useRef(0);
 // 마커 조회/상태 저장 시 users 테이블의 실제 파일 배정을 확인합니다.
 // 파일 배정이 로그인 이후 변경됐다면 오래된 엑셀의 데이터를 잘못 갱신하지 않습니다.
 const getVerifiedAssignedDataFile = async () => {
+  if (AUTH_MAP_PREVIEW) {
+    if (!currentUser || !secureMapActiveRef.current) throw Error("로그인한 사용자 정보가 없습니다.");
+    try {
+      const p = await verifiedWorkerMapProfile(getWorkPreviewClient(), currentUser);
+      if (!secureMapActiveRef.current) throw Error("Session closed");
+      return p.data_file;
+    } catch (error) {
+      if (secureMapActiveRef.current) handleLogout();
+      throw error;
+    }
+  }
   const userId = String(currentUser?.id ?? "").trim();
   if (!userId) throw new Error("로그인한 사용자 정보가 없습니다.");
 
@@ -2130,10 +2306,43 @@ const fetchMetersStatusByIds = async (meterIds) => {
   const setActiveOverlay = (ov) => (window.__activeOverlayRef = ov);
 
 
+  const enterVerifiedWorkerMap = async () => {
+    const client = getWorkPreviewClient();
+    if (supabase !== client) throw Error("Authenticated shared client required");
+    const profile = await verifiedActiveMapProfile(client);
+    // Never carry a cached workbook across authenticated identities.
+    invalidateExcelCache();
+    secureAuthIdRef.current = profile.auth_user_id;
+    secureMapActiveRef.current = true;
+    if (profile.worker_type!=="관리자") await loadData(profile.data_file);
+    else setData([]);
+    await verifiedActiveMapProfile(client, profile);
+    if (!secureMapActiveRef.current) throw Error("Session closed");
+    setCurrentUser(profile);
+    setLoggedIn(true);
+  };
+
   /** 🔐 수동 로그인 처리 **/
   const handleLogin = async (e) => {
     e.preventDefault();
-    debugLog("[DEBUG][LOGIN] 로그인 시도:", user);
+    if (AUTH_PREVIEW) {
+      if (previewBusyRef.current) return;
+      previewBusyRef.current = true;
+      try {
+        await signInPreview(user.trim(), password);
+        if (AUTH_MAP_PREVIEW) await enterVerifiedWorkerMap();
+        else setPreviewUser(await restorePreviewSession());
+      } catch {
+        secureMapActiveRef.current = false;
+        if (AUTH_MAP_PREVIEW) { invalidateExcelCache(); setData([]); setCurrentUser(null); }
+        setPreviewUser(null);
+        try { await signOutPreview(); } catch {}
+        alert("신규 인증 테스트 로그인 실패");
+      }
+      finally { setPassword(""); previewBusyRef.current = false; }
+      return;
+    }
+    debugLog("[DEBUG][LOGIN] 로그인 시도");
 
     const { data: users, error } = await supabase
       .from("users")
@@ -2147,7 +2356,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
 
     if (users && users.length > 0 && users[0].password === password) {
       const userData = users[0];
-      debugLog("[DEBUG][LOGIN] ✅ 로그인 성공:", userData);
+      debugLog("[DEBUG][LOGIN] ✅ 로그인 성공");
 
       // ✅ 로컬에 user id 저장 → 다음 접속 시 자동 로그인에 사용
       try {
@@ -2168,6 +2377,17 @@ const fetchMetersStatusByIds = async (meterIds) => {
 
   /** 🔓 로그아웃 처리 **/
   const handleLogout = () => {
+    if (AUTH_MAP_PREVIEW) {
+      secureMapActiveRef.current = false;
+      secureAuthIdRef.current = null;
+      previewBusyRef.current = true;
+      metersFetchSeqRef.current++;
+      customMarkersFetchSeqRef.current++;
+      invalidateExcelCache();
+      // Existing synchronous cleanup below removes all map state immediately.
+      // Reload after sign-out also clears the phone-support module cache.
+      void signOutPreview().then(() => window.location.reload()).catch(() => alert("인증 로그아웃 실패: 다시 시도해주세요.")).finally(() => { previewBusyRef.current = false; });
+    }
     debugLog("[DEBUG][AUTH] 로그아웃");
 
     // ✅ 자동 로그인 방지: 저장된 사용자 ID 제거
@@ -2239,9 +2459,43 @@ const fetchMetersStatusByIds = async (meterIds) => {
   };
 
 
+  // Isolated authenticated map: recheck on return and periodically while visible.
+  // Auth event callbacks never await Supabase methods.
+  useEffect(() => {
+    if (!AUTH_MAP_PREVIEW || !loggedIn || !currentUser) return;
+    let disposed = false, pending = false;
+    const verify = async () => {
+      if (disposed || pending || !secureMapActiveRef.current || document.visibilityState === "hidden") return;
+      pending = true;
+      try { await verifiedActiveMapProfile(getWorkPreviewClient(), currentUser); }
+      catch {
+        if (!disposed && secureMapActiveRef.current) handleLogout();
+      } finally { pending = false; }
+    };
+    window.addEventListener("focus", verify);
+    document.addEventListener("visibilitychange", verify);
+    const timer = window.setInterval(verify, 60000);
+    return () => { disposed = true; window.clearInterval(timer); window.removeEventListener("focus", verify); document.removeEventListener("visibilitychange", verify); };
+  }, [loggedIn, currentUser]);
+
   /** 🔐 앱 시작 시 자동 로그인 시도 **/
   useEffect(() => {
     const autoLogin = async () => {
+      if (AUTH_PREVIEW) {
+        if (AUTH_MAP_PREVIEW) {
+          if (secureRestoreAttemptedRef.current || loggedIn) return;
+          secureRestoreAttemptedRef.current = true;
+          if (previewBusyRef.current) return;
+          previewBusyRef.current = true;
+          try { if (await restorePreviewSession()) await enterVerifiedWorkerMap(); }
+          catch { secureMapActiveRef.current=false; invalidateExcelCache(); setData([]); setCurrentUser(null); try { await signOutPreview(); } catch {} }
+          finally { previewBusyRef.current=false; }
+        } else {
+          try { setPreviewUser(await restorePreviewSession()); }
+          catch { setPreviewUser(null); }
+        }
+        return;
+      }
       if (loggedIn) {
         debugLog("[DEBUG][AUTH] 이미 로그인 상태 — 자동 로그인 스킵");
         return;
@@ -2285,7 +2539,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
       }
 
       const userData = users[0];
-      debugLog("[DEBUG][AUTH] ✅ 자동 로그인 사용자 데이터:", userData);
+      debugLog("[DEBUG][AUTH] ✅ 자동 로그인 성공");
 
       setCurrentUser(userData);
       await loadData(userData.data_file);
@@ -2366,6 +2620,7 @@ rows.forEach((d) => {
       requestFullRender.current();
     } catch (e) {
       debugError("[ERROR][DATA] 엑셀 로드 실패:", e.message);
+      if (AUTH_MAP_PREVIEW) throw e;
     }
   };
 
@@ -3421,6 +3676,7 @@ const runSearch = () => {
             .select("info,worker_type")
             .eq("id", currentUser?.id || "")
             .maybeSingle();
+          if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
           const popupPrivacyOn =
             !!popupPrivacyError ||
             !popupPrivacyRow ||
@@ -3436,6 +3692,7 @@ const runSearch = () => {
           const popupEl = document.createElement("div");
           // phone-support.js에서도 동일한 ON/OFF 설정을 사용합니다.
           popupEl.dataset.amimapInfo = popupPrivacyOn ? "ON" : "OFF";
+          if (AUTH_MAP_PREVIEW) bindAuthenticatedPopup(popupEl, currentUser);
           popupEl.style.cssText = `
             position: relative;
             background:white;
@@ -3974,19 +4231,26 @@ const openCustomMarkerEditor = (markerObj) => {
     const nextObj = { id, lat: draft.lat, lng: draft.lng, text: nextText };
 
     // ✅ 화면 즉시 반영
-    setCustomMarkers((prev) =>
+    const applyEdit = () => setCustomMarkers((prev) =>
       prev.map((m) =>
         m.id === id ? { ...m, text: nextText, lat: draft.lat, lng: draft.lng }: m
               )
                     );
+    if (!AUTH_MAP_PREVIEW) applyEdit();
 
     // ✅ DB 반영(실시간 X) + 필요 시 강제 최신화
     (async () => {
       try {
         await upsertCustomMarkerToDB(nextObj);
+        if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) applyEdit();
         await fetchCustomMarkersFromDB(true);
       } catch (err) {
         debugError("[ERROR][CUSTOM] update:", err.message);
+        if (AUTH_MAP_PREVIEW) {
+          // Restore the displayed position after a rejected drag/save.
+          try { const pos = new window.kakao.maps.LatLng(current.lat, current.lng); marker.setPosition(pos); label?.setPosition(pos); } catch {}
+          alert("임의 마커 수정 실패");
+        }
       }
     })();
 
@@ -4015,15 +4279,18 @@ const openCustomMarkerEditor = (markerObj) => {
   closeCustomEditOverlay();
 
   // ✅ 화면 즉시 제거
-  setCustomMarkers((prev) => prev.filter((m) => m.id !== targetId));
+  const applyDelete = () => setCustomMarkers((prev) => prev.filter((m) => m.id !== targetId));
+  if (!AUTH_MAP_PREVIEW) applyDelete();
 
   // ✅ DB 삭제 + 필요 시 강제 최신화
   (async () => {
     try {
       await deleteCustomMarkerFromDB(targetId);
+      if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) applyDelete();
       await fetchCustomMarkersFromDB(true);
     } catch (err) {
       debugError("[ERROR][CUSTOM] delete:", err.message);
+      if (AUTH_MAP_PREVIEW) alert("임의 마커 삭제 실패");
     }
   })();
 };
@@ -4234,14 +4501,16 @@ useEffect(() => {
           const markerObj = { id, lat, lng, text };
 
           // ✅ 화면 즉시 반영
-          setCustomMarkers((prev) => [...prev, markerObj]);
+          if (!AUTH_MAP_PREVIEW) setCustomMarkers((prev) => [...prev, markerObj]);
 
           (async () => {
             try {
               await upsertCustomMarkerToDB(markerObj);
+              if (AUTH_MAP_PREVIEW && secureMapActiveRef.current) setCustomMarkers((prev) => [...prev, markerObj]);
               await fetchCustomMarkersFromDB(true);
             } catch (e) {
               debugError("[ERROR][CUSTOM] insert:", e.message);
+              if (AUTH_MAP_PREVIEW) alert("임의 마커 저장 실패");
             } finally {
               cleanupDraftMarker(); // ✅ 임시 마커 제거
             }
@@ -4262,6 +4531,16 @@ useEffect(() => {
 
 
     // ✅ 미좌표(좌표 없는) 항목 상태 변경 전용: "완료/불가"만 처리
+  // Require acknowledgment for every requested meter in either auth mode.
+  const confirmSavedMeters = (rows, payload) => {
+    if(!Array.isArray(rows)||rows.length!==payload.length)throw Error("저장 확인 실패");
+    const expected=payload.map(r=>normalizeMeterId(r.meter_id)).sort();
+    const received=rows.map(r=>normalizeMeterId(r?.meter_id)).sort();
+    if(expected.some((id,i)=>!id||id!==received[i]))throw Error("저장 확인 실패");
+  };
+  const statusSaveErrorMessage = (error) => error?.code === "23505"
+    ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요."
+    : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.";
   const updateStatusNoCoord = async (meterId, newStatus) => {
     try {
       if (!currentUser?.data_file) return;
@@ -4281,13 +4560,11 @@ useEffect(() => {
         updated_at: new Date().toISOString(),
       };
 
-      const { data: savedRows, error } = await supabase
-        .from("meters")
-        .upsert([payload], { onConflict: "data_file,meter_id,address" })
-        .select("meter_id");
-
-      if (error) throw error;
-      if (!Array.isArray(savedRows) || savedRows.length !== 1) throw Error("저장 확인 실패");
+      const assignedFile=await getVerifiedAssignedDataFile();
+      if(!normId||!row.meter_id||assignedFile!==payload.data_file)throw Error("할당 파일 또는 계기 정보 변경");
+      const savedRows=await mapWorkRouting.saveStatus(assignedFile, [payload], newStatus, true);
+      confirmSavedMeters(savedRows,[payload]);
+      if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // ✅ 화면 즉시 반영
       setData((prev) =>
@@ -4297,7 +4574,7 @@ useEffect(() => {
       );
     } catch (e) {
       debugError("[ERROR][NOCOORD STATUS] 저장 실패:", e.message);
-      alert(e?.code === "23505" ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요." : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.");
+      alert(statusSaveErrorMessage(e));
     }
   };
 
@@ -4335,13 +4612,9 @@ useEffect(() => {
         };
       });
 
-      const { data: savedRows, error: upsertError } = await supabase
-  .from("meters")
-  .upsert(payload, { onConflict: "data_file,meter_id,address" })
-  .select("meter_id"); // ✅ 응답 최소화
-
-if (upsertError) throw upsertError;
-if (!Array.isArray(savedRows) || savedRows.length !== payload.length) throw Error("저장 확인 실패");
+      const savedRows=await mapWorkRouting.saveStatus(assignedFile, payload, newStatus, false);
+      confirmSavedMeters(savedRows,payload);
+      if (AUTH_MAP_PREVIEW && !secureMapActiveRef.current) return;
 
       // user_last_locations는 meters에서 최근 작업 위치를 계산하는 읽기 전용 VIEW입니다.
       // 위 meters UPSERT가 완료되면 관리자 위치 조회에도 자동 반영되므로
@@ -4382,7 +4655,7 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
 
     } catch (e) {
       debugError("[ERROR][STATUS] 저장 실패:", e.message);
-      alert(e?.code === "23505" ? "작업 상태 저장 실패: 기존 계기 데이터와 충돌했습니다. 관리자에게 문의해주세요." : "작업 상태 저장을 확인하지 못했습니다. 통신 상태 확인 후 다시 시도해주세요.");
+      alert(statusSaveErrorMessage(e));
     }
   };
 
@@ -4399,45 +4672,20 @@ debugLog("[DEBUG][STATUS] 🔁 전체 지도 최신화 완료");
   otherUserOverlays.current.forEach((ov) => ov.setMap(null));
   otherUserOverlays.current = [];
 
-  // 1) users 테이블에서 worker_type 이 입력된 일반사용자만 추림
-  const { data: userRows, error: userError } = await supabase
-    .from("users")
-    .select("id,data_file,worker_type");
-
-  if (userError) {
-    debugError("[ERROR][OTHERS] users:", userError.message);
-    return;
-  }
-
-  const workerTypeByUser = new Map();
-  const allowedUserIds = new Set(
-    (userRows || [])
-      .filter((u) => {
-        const workerType = String(u?.worker_type ?? "").trim();
-        if (!workerType || workerType.toUpperCase() === "NULL") return false;
-        return workerType !== USER_ROLE.ADMIN;
-      })
-      .map((u) => {
-        const uid = String(u.id);
-        workerTypeByUser.set(uid, String(u?.worker_type ?? "").trim());
-        return uid;
-      })
-  );
-
-  debugLog("[DEBUG][OTHERS] worker_type users:", allowedUserIds.size);
-
-  // 2) 마지막 위치 조회
-  const { data: rows, error } = await supabase
-    .from("user_last_locations")
-    .select("user_id,data_file,address,lat,lng,status,updated_at")
-    .not("user_id", "is", null)
-    .order("updated_at", { ascending: false })
-    .limit(5000);
-
-  if (error) {
-    debugError("[ERROR][OTHERS] user_last_locations:", error.message);
-    return;
-  }
+  let locationResult;
+  if (AUTH_MAP_PREVIEW) {
+    try {
+      await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+      locationResult=await mapWorkRouting.adminLocations();
+      await verifiedActiveMapProfile(getWorkPreviewClient(),currentUser);
+      if (!secureMapActiveRef.current) return;
+    } catch (error) {
+      debugError("[ADMIN][LOCATIONS] 조회 실패:",error.message);
+      return;
+    }
+  } else locationResult = await mapWorkRouting.adminLocations();
+  if (!locationResult) return;
+  const {rows,allowedUserIds,workerTypeByUser}=locationResult;
 
   debugLog("[DEBUG][OTHERS] fetched rows:", rows?.length || 0);
 
@@ -4646,6 +4894,8 @@ useEffect(() => {
     );
   }
 
+  if (AUTH_PREVIEW && !AUTH_MAP_PREVIEW && previewUser) return <AuthPreviewPanel onExit={() => setPreviewUser(null)} />;
+
   /** 로그인 UI **/
   if (!loggedIn)
     return (
@@ -4690,7 +4940,7 @@ useEffect(() => {
                 color: "#777",
               }}
             >
-              아이디와 비밀번호를 입력해주세요
+              {AUTH_PREVIEW ? "신규 인증 테스트: 이메일과 비밀번호를 입력해주세요" : "아이디와 비밀번호를 입력해주세요"}
             </div>
           </div>
 
@@ -5545,7 +5795,9 @@ useEffect(() => {
         </button>
 
         <button
+          disabled={AUTH_MAP_PREVIEW && isAdmin}
           onClick={() => {
+            if (AUTH_MAP_PREVIEW && isAdmin) return;
             setIsAddMarkerMode((v) => {
               const next = !v;
               if (!next) cleanupDraftMarker(); // 끌 때 임시 마커/입력창 정리

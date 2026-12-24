@@ -1,0 +1,125 @@
+name: Auth build compatibility
+on:
+  push:
+    branches: [security/hardening-20261221]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - preview: "false"
+            map_preview: "false"
+          - preview: "true"
+            map_preview: "false"
+          - preview: "true"
+            map_preview: "true"
+    env:
+      VITE_SUPABASE_URL: http://127.0.0.1:54321
+      VITE_SUPABASE_KEY: dummy-public-build-key
+      VITE_KAKAO_JAVASCRIPT_KEY: dummy-build-key
+      VITE_AMIMAPER_AUTH_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
+      VITE_AMIMAPER_AUTH_MAP_PREVIEW: ${{ matrix.map_preview }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - run: node --check src/auth-session.js && node --check security/auth-smoke.mjs
+      - run: node security/excel-check.cjs
+      - run: node --experimental-default-type=module security/excel-cache-check.mjs
+      - run: node security/inventory-import.cjs
+      - run: node security/inventory-sync-check.cjs
+      - run: node security/inventory-performance-check.cjs
+      - run: node security/storage-event-check.cjs
+      - run: node --experimental-default-type=module security/address-transform-check.mjs
+      - run: node --experimental-default-type=module security/work-rpc-check.mjs
+      - run: node --experimental-default-type=module security/work-ui-routing-check.mjs
+      - run: node --experimental-default-type=module security/auth-map-profile-check.mjs
+      - run: node --experimental-default-type=module security/admin-assignment-check.mjs
+      - run: node security/password-reset-service-check.mjs
+      - run: npm run build
+      - run: test -s dist/index.html
+      - run: npm install --no-save --no-package-lock playwright@1.58.2
+      - run: npm audit --json || true
+      - run: npx playwright install --with-deps chromium
+      - run: |
+          npx vite preview --config vite.config.performance.js --host 127.0.0.1 --port 4173 --strictPort > /tmp/amimaper-preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:4173/ >/dev/null && break; sleep 1; done
+          if [ "$VITE_AMIMAPER_AUTH_MAP_PREVIEW" = false ]; then node security/browser-check.cjs; fi
+          if [ "$VITE_AMIMAPER_AUTH_PREVIEW" = false ] || [ "$VITE_AMIMAPER_AUTH_MAP_PREVIEW" = true ]; then node security/legacy-map-browser-check.cjs; fi
+
+      - run: npm audit --audit-level=high
+
+  postgres-rpc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture-only
+          POSTGRES_DB: amimaper_fixture
+        ports:
+          - 54329:5432
+        options: --health-cmd "pg_isready -U postgres -d amimaper_fixture" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 54329
+      PGUSER: postgres
+      PGPASSWORD: fixture-only
+      PGDATABASE: amimaper_fixture
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Execute isolated SQL fixture
+        run: |
+          test "$PGHOST" = 127.0.0.1 && test "$PGDATABASE" = amimaper_fixture
+          createdb amimaper_status_hotfix_fixture
+          PGDATABASE=amimaper_status_hotfix_fixture psql -X -v ON_ERROR_STOP=1 -f security/status-index-fixture.sql
+          PGDATABASE=amimaper_status_hotfix_fixture psql -X -v ON_ERROR_STOP=1 -f security/status-index-migration-assert.sql
+          dropdb amimaper_status_hotfix_fixture
+          psql -X -v ON_ERROR_STOP=1 -c "DROP ROLE anon, authenticated, service_role;"
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-check.sql
+          test "$(tail -n 1 security/work-rpc-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/work-rpc-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-rpc-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-integrated-check.sql
+          test "$(tail -n 1 security/rls-storage-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/rls-storage-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-integrated-assert.sql
+          test "$(tail -n 1 security/storage-invalidation-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-invalidation-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/storage-invalidation-check.sql
+          python3 security/postgres-concurrency-check.py
+          test "$(tail -n 1 security/auth-profile-candidate.sql)" = 'ROLLBACK;'
+          {
+            echo "CREATE TEMP TABLE saved_links AS SELECT * FROM amimaper_private.auth_links; DELETE FROM amimaper_private.auth_links;"
+            echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"
+            sed '$s/^ROLLBACK;$/COMMIT;/' security/auth-profile-candidate.sql
+            cat security/postgres-auth-profile-assert.sql
+          } | psql -X -v ON_ERROR_STOP=1
+          test "$(tail -n 1 security/admin-assignment-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-assignment-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-assignment-assert.sql
+          test "$(tail -n 1 security/admin-profile-edit-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-profile-edit-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-profile-edit-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -c "CREATE TABLE auth.sessions(id uuid PRIMARY KEY,user_id uuid NOT NULL); INSERT INTO auth.sessions VALUES ('10000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000001'),('10000000-0000-0000-0000-000000000004','00000000-0000-0000-0000-000000000004');"
+          test "$(tail -n 1 security/session-guard-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/session-guard-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-session-guard-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -c "ALTER TABLE auth.sessions ADD COLUMN created_at timestamptz NOT NULL DEFAULT clock_timestamp();"
+          test "$(tail -n 1 security/password-reset-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/password-reset-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-password-reset-assert.sql

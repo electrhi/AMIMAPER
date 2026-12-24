@@ -1,0 +1,16 @@
+import assert from "node:assert/strict";
+import {resetLinkedWorkerPassword} from "./password-reset-service.mjs";
+const actor="00000000-0000-0000-0000-000000000004",target="00000000-0000-0000-0000-000000000001",op="20000000-0000-0000-0000-000000000001";
+const input={target:"fixture-worker",password:"synthetic-only-password",operationId:op};
+let calls=[],deny=false,authFailure=false,finishFailure=false,wrongUser=false;
+const caller={auth:{getUser:async()=>({data:{user:{id:actor}}})},rpc:async(name,args)=>{calls.push([name,args]);return deny?{error:Error("denied")}:{data:target};}};
+const service={auth:{admin:{updateUserById:async(id,args)=>{calls.push(["auth-update",id,Object.keys(args)]);return authFailure?{error:Error("synthetic-only-password")}:{data:{user:{id:wrongUser?actor:id}}};}}},rpc:async(name,args)=>{calls.push([name,args]);return finishFailure?{error:Error("fixture failure")}:{data:true};}};
+const run=()=>resetLinkedWorkerPassword({caller,service},input);
+await assert.rejects(resetLinkedWorkerPassword({caller,service},{...input,password:"short"}),/INVALID_RESET_REQUEST/);assert.equal(calls.length,0);
+deny=true;await assert.rejects(run(),/RESET_NOT_CONFIRMED/);assert.equal(calls.length,1);
+deny=false;calls=[];authFailure=true;await assert.rejects(run(),/RESET_PENDING_REVIEW/);assert.deepEqual(calls.map(c=>c[0]),["amimaper_begin_password_reset","auth-update"]);
+authFailure=false;wrongUser=true;calls=[];await assert.rejects(run(),/RESET_PENDING_REVIEW/);assert.equal(calls.length,2);
+wrongUser=false;finishFailure=true;calls=[];await assert.rejects(run(),/RESET_PENDING_REVIEW/);assert.equal(calls.length,3);
+finishFailure=false;calls=[];assert.deepEqual(await run(),{ok:true,operationId:op});
+assert.deepEqual(calls,[["amimaper_begin_password_reset",{p_target:"fixture-worker",p_operation:op}],["auth-update",target,["password"]],["amimaper_finish_password_reset",{p_operation:op,p_auth_user:target}]]);
+console.log("PASS password reset service ordering, authorization denial, ambiguous outcome and no credential output");
