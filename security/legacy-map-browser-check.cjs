@@ -2,6 +2,7 @@ const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const XLSX = require("xlsx");
 (async()=>{
+ const secure=process.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW==="true";
  const browser=await chromium.launch({headless:true});
  try{
   const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
@@ -11,6 +12,9 @@ const XLSX = require("xlsx");
   const workbook=XLSX.write(book,{bookType:"xlsx",type:"buffer"});
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
   const writes=[],statuses=new Map();
+  let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0;
+  const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
+  const jwt=["eyJhbGciOiJIUzI1NiJ9",Buffer.from(JSON.stringify({sub:authUser.id,exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),"dummy"].join(".");
   await context.addInitScript(()=>{
    window.__copied=[];
    Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async t=>{window.__copied.push(t);}}});
@@ -34,16 +38,35 @@ const XLSX = require("xlsx");
    const headers={"access-control-allow-origin":"*","access-control-allow-headers":"*","access-control-allow-methods":"*"};
    const reply=(status,body)=>route.fulfill({status,headers,contentType:"application/json",body:JSON.stringify(body)});
    if(req.method()==="OPTIONS")return reply(200,{});
+   if(secure){
+    if(u.pathname==="/auth/v1/token")return reply(200,{access_token:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:authUser});
+    if(u.pathname==="/auth/v1/user")return reply(200,authUser);
+    if(u.pathname==="/auth/v1/logout"){logout++;return reply(200,{});}
+    if(u.pathname.startsWith("/rest/v1/")||u.pathname.startsWith("/storage/v1/"))assert.equal(req.headers().authorization,"Bearer "+jwt);
+    if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
+     const {password,...p}=account;
+     return reply(200,profileMode==="unlinked"?[]:[{...p,worker_type:profileMode==="admin"?"관리자":p.worker_type}]);
+    }
+    if(u.pathname==="/rest/v1/rpc/amimaper_save_status"){
+     secureWrites++;const p=req.postDataJSON();assert.equal(p.p_file,account.data_file);
+     assert.equal(typeof p.p_no_coord,"boolean");
+     for(const row of p.p_rows){assert.equal(row.user_id,undefined);assert.equal(row.data_file,undefined);const saved={...row,status:p.p_status,user_id:account.id,data_file:p.p_file,updated_at:new Date().toISOString()};writes.push(saved);statuses.set(row.meter_id,saved);}
+     return reply(200,p.p_rows.map(({meter_id})=>({meter_id})));
+    }
+   }
    if(u.pathname==="/rest/v1/users"){
     assert.equal(u.searchParams.get("id"),"eq."+account.id);
+    if(secure)assert.equal(u.searchParams.get("select"),"info,worker_type");else legacyLogins++;
+    if(secure)return reply(200,{info:account.info,worker_type:account.worker_type});
     return reply(200,req.headers().accept?.includes("vnd.pgrst.object")?account:[account]);
    }
    if(u.pathname==="/rest/v1/meters"){
     if(req.method()==="POST"){
+     assert(!secure,"Direct write in authenticated map");
      const body=req.postDataJSON();for(const row of body){assert.equal(row.data_file,account.data_file);assert.equal(row.user_id,account.id);writes.push(row);statuses.set(row.meter_id,row);}
      return reply(201,body.map(({meter_id})=>({meter_id})));
     }
-    assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);
+    mapReads++;assert.equal(u.searchParams.get("data_file"),"eq."+account.data_file);
     return reply(200,[...statuses.values()].map((row,i)=>({...row,id:i+1})));
    }
    if(u.pathname.includes("/storage/v1/object/")&&u.pathname.endsWith("/fixture.xlsx"))return route.fulfill({status:200,headers,contentType:"application/octet-stream",body:workbook});
@@ -52,7 +75,20 @@ const XLSX = require("xlsx");
   });
   const page=await context.newPage();const errors=[];page.on("pageerror",e=>errors.push(e.message));page.on("dialog",d=>d.accept());
   await page.goto("http://127.0.0.1:4173");
-  await page.getByPlaceholder("아이디를 입력하세요").fill(account.id);
+  if(secure){
+   await page.evaluate(()=>localStorage.setItem("amimap_user_id","forged-legacy-id"));
+   for(const mode of ["unlinked","admin"]){
+    profileMode=mode;
+    await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+    await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+    await page.getByRole("button",{name:"로그인",exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector('input[type=password]')?.value==="");
+    assert.equal(await page.locator("#map").count(),0);
+    assert.equal(mapReads,0);
+   }
+   profileMode="linked";
+  }
+  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await page.getByRole("button",{name:"로그인",exact:true}).click();
   await page.locator("#map").waitFor();
@@ -89,7 +125,11 @@ const XLSX = require("xlsx");
   await page.reload();await page.locator("#map").waitFor();
   await page.getByRole("button",{name:"로그아웃",exact:true}).click();
   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+  if(secure){
+   await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
+   assert.equal(legacyLogins,0);assert.equal(secureWrites,2);assert(logout>=1);
+  }
   assert.deepEqual(errors,[]);
-  console.log("PASS actual legacy map login, masked clipboard, MAC copy, status writes, no-coordinate list, filter controls and reload");
+  console.log("PASS actual "+(secure?"authenticated":"legacy")+" map login, masked clipboard, MAC copy, status writes, no-coordinate list, filter controls and reload");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
