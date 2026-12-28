@@ -43,5 +43,23 @@ export function createAdminAssignmentPreview(client,expected){
   if(!data||keys.some(k=>data[k]!==next[k]))throw Error("Unexpected profile result");
   await verify();return data;
  }
- return {factors,unlock,assign,editProfile,async ready(){await verify();return await assurance()==="aal2";}};
+ async function resetRequest(body){
+  await verify();
+  if(await assurance()!=="aal2")throw Error("MFA required");
+  const {data,error}=await client.functions.invoke("amimaper-password-reset-preview",{body});
+  if(error||!data||data.operationId!==body.operationId)throw Error("Reset result unconfirmed");
+  await verify();return data;
+ }
+ async function resetPassword(target,password,operationId){
+  if(typeof target!=="string"||!target.trim()||typeof password!=="string"||password.length<16||password.length>128)throw Error("Invalid reset request");
+  const data=await resetRequest({action:"reset",target,password,operationId});
+  if(data.ok!==true)throw Error("Reset result unconfirmed");
+  return data;
+ }
+ async function resetStatus(operationId){
+  const data=await resetRequest({action:"status",operationId});
+  if(!["pending_review","completed","not_found"].includes(data.status))throw Error("Invalid reset status");
+  return data.status;
+ }
+ return {factors,unlock,assign,editProfile,resetPassword,resetStatus,async ready(){await verify();return await assurance()==="aal2";}};
 }

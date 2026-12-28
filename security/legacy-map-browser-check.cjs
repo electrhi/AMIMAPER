@@ -13,6 +13,7 @@ const XLSX = require("xlsx");
   const account={id:"fixture-worker",password:"fixture-password",data_file:"fixture.xlsx",worker_type:"개통",info:"ON",can_view_others:false};
   const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
   let rejectStatus=true,emptyStatus=false;
+  let resetCalls=0,resetStatusCalls=0,lastResetOp="",resetOutcome="pending_review";
   let managedProfile={worker_type:"모뎀작업자",can_view_others:false,Group:1,category:2},profileEdits=0;
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
@@ -63,6 +64,12 @@ const XLSX = require("xlsx");
     if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
      const {password,...p}=account;
      return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="adminReadOnly"?"":profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:["admin","adminReadOnly"].includes(profileMode)?"관리자":p.worker_type}]);
+    }
+    if(u.pathname==="/functions/v1/amimaper-password-reset-preview"){
+     assert.equal(profileMode,"adminReadOnly");assert.equal(req.headers().authorization,"Bearer "+jwt2);assert.equal(req.method(),"POST");
+     const p=req.postDataJSON();
+     if(p.action==="reset"){assert.equal(p.target,"fixture-managed-worker");assert.equal(p.password,"fixture-only-password");assert.deepEqual(Object.keys(p).sort(),["action","operationId","password","target"]);lastResetOp=p.operationId;resetCalls++;return reply(409,{error:"reset_not_confirmed",operationId:lastResetOp});}
+     assert.equal(p.action,"status");assert.deepEqual(Object.keys(p).sort(),["action","operationId"]);assert.equal(p.operationId,lastResetOp);resetStatusCalls++;return reply(200,{operationId:lastResetOp,status:resetOutcome});
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_admin_edit_profile"){
      assert.equal(adminAal,"aal2");assert.equal(profileMode,"adminReadOnly");
@@ -315,6 +322,20 @@ const XLSX = require("xlsx");
    await adminPage.getByText("사용자 편집",{exact:true}).waitFor();
    assert(await adminPage.getByLabel("아이디",{exact:true}).isDisabled());
    assert.equal(await adminPage.getByLabel("비밀번호",{exact:true}).count(),0);
+   const newPassword=adminPage.getByLabel("새 비밀번호",{exact:true}),confirmPassword=adminPage.getByLabel("새 비밀번호 확인",{exact:true});
+   await newPassword.fill("fixture-only-password");await confirmPassword.fill("different-password");
+   const resetButton=adminPage.getByRole("button",{name:"비밀번호 재설정",exact:true});
+   await resetButton.click();await adminPage.getByText("새 비밀번호 16~128자 및 확인값을 확인하세요.",{exact:true}).waitFor();assert.equal(resetCalls,0);
+   await confirmPassword.fill("fixture-only-password");await resetButton.click();
+   await adminPage.getByText("재설정 결과 미확인 · 작업 ID로 상태를 조회하세요. 자동 재시도하지 마세요.",{exact:true}).waitFor();
+   assert.equal(resetCalls,1);assert.equal(await newPassword.inputValue(),"");assert.equal(await confirmPassword.inputValue(),"");assert(await resetButton.isDisabled());
+   await adminPage.getByRole("button",{name:"닫기",exact:true}).click();
+   assert.equal(await adminPage.getByLabel("재설정 작업 ID",{exact:true}).inputValue(),lastResetOp);
+   await adminPage.getByRole("button",{name:"재설정 상태 조회"}).click();await adminPage.getByText("재설정 확인 필요 · 관리자 검토 중",{exact:true}).waitFor();
+   resetOutcome="completed";await adminPage.getByRole("button",{name:"재설정 상태 조회"}).click();await adminPage.getByText("재설정 완료 확인",{exact:true}).waitFor();assert.equal(resetCalls,1);assert.equal(resetStatusCalls,2);
+   assert(!(await adminPage.evaluate(()=>JSON.stringify(localStorage)+JSON.stringify(sessionStorage))).includes("fixture-only-password"));
+   console.log("PASS actual administrator password reset confirmation, uncertain outcome, status lookup and credential clearing");
+   await adminPage.getByRole("button",{name:"상세 편집"}).click();await adminPage.getByText("사용자 편집",{exact:true}).waitFor();
    await adminPage.getByLabel("역할",{exact:true}).selectOption("계기작업자");
    await adminPage.getByLabel("조",{exact:true}).fill("7");
    await adminPage.getByRole("button",{name:"저장",exact:true}).click();

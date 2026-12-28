@@ -334,6 +334,41 @@ function AdminPage({ currentUser, onBack }) {
   const [assignmentMessage,setAssignmentMessage] = useState("");
   const [assignmentBusy,setAssignmentBusy] = useState(false);
   const assignmentBusyRef = useRef(false);
+  const passwordResetPreview=readOnly && import.meta.env.VITE_AMIMAPER_PASSWORD_RESET_PREVIEW==="true";
+  const resetPasswordRef=useRef(null);
+  const resetConfirmationRef=useRef(null);
+  const [resetOperation,setResetOperation]=useState("");
+  const [resetLookup,setResetLookup]=useState("");
+  const [resetMessage,setResetMessage]=useState("");
+  const [resetUncertain,setResetUncertain]=useState(false);
+  const [resetTarget,setResetTarget]=useState("");
+  const checkResetStatus=async()=>{
+    if(!passwordResetPreview||!assignmentReady||assignmentBusyRef.current)return;
+    const id=resetLookup.trim();
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)){setResetMessage("올바른 작업 ID를 입력하세요.");return;}
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    try{
+      const status=await assignmentApi.resetStatus(id);
+      setResetMessage(status==="completed"?"재설정 완료 확인":status==="pending_review"?"재설정 확인 필요 · 관리자 검토 중":"작업 기록 없음 · 재설정 여부 확인 필요");
+      if(id===resetOperation&&status==="completed")setResetUncertain(false);
+    }catch{setResetMessage("재설정 상태 조회 실패 · 인증 및 연결을 확인하세요.");}
+    finally{assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
+  const submitPasswordReset=async(target)=>{
+    if(!passwordResetPreview||!assignmentReady||assignmentBusyRef.current||resetUncertain)return;
+    const password=resetPasswordRef.current?.value||"";
+    const confirmation=resetConfirmationRef.current?.value||"";
+    if(password.length<16||password.length>128||password!==confirmation){setResetMessage("새 비밀번호 16~128자 및 확인값을 확인하세요.");return;}
+    if(!window.confirm(target+" 계정의 비밀번호를 재설정하시겠습니까? 기존 업무 세션은 차단됩니다."))return;
+    if(resetPasswordRef.current)resetPasswordRef.current.value="";
+    if(resetConfirmationRef.current)resetConfirmationRef.current.value="";
+    const id=crypto.randomUUID();
+    setResetOperation(id);setResetLookup(id);setResetTarget(target);setResetUncertain(true);
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    try{await assignmentApi.resetPassword(target,password,id);setResetUncertain(false);setResetMessage("비밀번호 재설정 완료");}
+    catch{setResetMessage("재설정 결과 미확인 · 작업 ID로 상태를 조회하세요. 자동 재시도하지 마세요.");}
+    finally{assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
   const refreshAssignmentMfa = async () => {
     if(!readOnly)return;
     if(assignmentBusyRef.current)return;
@@ -899,8 +934,14 @@ function AdminPage({ currentUser, onBack }) {
                 관리자 페이지
               </div>
               {readOnly && <div style={{marginTop:12,display:"grid",gap:8}}>
-                <p>신규 인증 관리자 테스트 · ID·비밀번호 변경 및 업로드 제한</p>
+                <p>{passwordResetPreview?"신규 인증 관리자 테스트 · ID 변경 및 업로드 제한":"신규 인증 관리자 테스트 · ID·비밀번호 변경 및 업로드 제한"}</p>
                 <p role="status">{assignmentMessage}</p>
+                {passwordResetPreview && <div style={{display:"grid",gap:6}}>
+                  <label>재설정 작업 ID <input aria-label="재설정 작업 ID" value={resetLookup} onChange={e=>setResetLookup(e.target.value)} maxLength={36}/></label>
+                  <button type="button" disabled={!assignmentReady||assignmentBusy} onClick={checkResetStatus}>재설정 상태 조회</button>
+                  {resetOperation&&<p>최근 요청: {resetTarget} · {resetOperation}</p>}
+                  {!editing&&<p role="status">{resetMessage}</p>}
+                </div>}
                 {!assignmentReady && <>
                   <button type="button" disabled={assignmentBusy} onClick={refreshAssignmentMfa}>파일 배정 인증 확인</button>
                   {mfaFactors.length>0 && <>
@@ -1437,6 +1478,13 @@ function AdminPage({ currentUser, onBack }) {
                 />
               </label>
 
+              {passwordResetPreview && <div style={{display:"grid",gap:8,border:"1px solid #cbd5e1",borderRadius:12,padding:10}}>
+                <strong>비밀번호 재설정 (격리 테스트)</strong>
+                <label>새 비밀번호<input aria-label="새 비밀번호" ref={resetPasswordRef} type="password" autoComplete="new-password" maxLength={128}/></label>
+                <label>새 비밀번호 확인<input aria-label="새 비밀번호 확인" ref={resetConfirmationRef} type="password" autoComplete="new-password" maxLength={128}/></label>
+                <button type="button" disabled={!assignmentReady||assignmentBusy||resetUncertain} onClick={()=>submitPasswordReset(editing.originalId)}>비밀번호 재설정</button>
+                <p role="status">{resetMessage}</p>
+              </div>}
               {!readOnly && <label style={{ display: "grid", gap: 6 }}>
                 <span style={{ fontSize: 13, fontWeight: 700, color: "#334155" }}>비밀번호</span>
                 <input

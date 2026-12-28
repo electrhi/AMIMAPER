@@ -26,6 +26,7 @@ jobs:
       VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_AUTH_MAP_PREVIEW: ${{ matrix.map_preview }}
+      VITE_AMIMAPER_PASSWORD_RESET_PREVIEW: ${{ matrix.map_preview }}
     steps:
       - uses: actions/checkout@v4
         with:
