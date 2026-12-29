@@ -23,6 +23,8 @@ async function advanceUploadPipeline(adapters,operationId){
    result=await initDurablePreparation(adapters,operationId);
    return {operationId,status:"initialized",total:result.total};
   case "batch":
+   // Do not claim addresses when no trusted geocoder is configured.
+   if(typeof adapters.lookup!=="function")return {operationId,status:"blocked_geocoder"};
    checkId(state.claim_id);
    result=await processDurableBatch(adapters,operationId,state.claim_id);
    return {operationId,status:result.done?"batches_complete":"processing",processed:result.processed,total:result.total};
