@@ -23,3 +23,18 @@ export async function stageAdminWorkbook(client,expected,file,operationId){
  await verify();
  return {operationId,path,name};
 }
+
+// Read-only progress: no processing, claim, source or credential data returned.
+export async function readAdminUploadProgress(client,expected,operationId){
+ if(typeof operationId!=="string"||!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(operationId))throw Error("Invalid operation");
+ async function verify(){
+  const p=await verifiedActiveMapProfile(client,expected);
+  const {data,error}=await client.auth.mfa.getAuthenticatorAssuranceLevel();
+  if(p.worker_type!=="관리자"||error||data?.currentLevel!=="aal2")throw Error("MFA required");
+ }
+ await verify();
+ const {data,error}=await client.rpc("amimaper_upload_batch_progress",{p_operation:operationId});
+ if(error||!data||!Number.isSafeInteger(data.processed)||!Number.isSafeInteger(data.total)||data.processed<0||data.total>100000||data.processed>data.total||!["queued","processing","batches_complete","prepared","needs_review"].includes(data.status)||(["batches_complete","prepared"].includes(data.status)&&data.processed!==data.total))throw Error("Progress unavailable");
+ await verify();
+ return {processed:data.processed,total:data.total,status:data.status};
+}

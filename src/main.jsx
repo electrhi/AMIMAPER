@@ -6,7 +6,7 @@ import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
 import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
 import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
-import { stageAdminWorkbook } from "./admin-upload-preview.js";
+import { stageAdminWorkbook, readAdminUploadProgress } from "./admin-upload-preview.js";
 import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
 import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
@@ -338,6 +338,18 @@ function AdminPage({ currentUser, onBack }) {
   const passwordResetPreview=readOnly && import.meta.env.VITE_AMIMAPER_PASSWORD_RESET_PREVIEW==="true";
   const uploadStagePreview=readOnly && import.meta.env.VITE_AMIMAPER_UPLOAD_STAGE_PREVIEW==="true";
   const [stageMessage,setStageMessage]=useState("");
+  const [stageLookup,setStageLookup]=useState("");
+  const [stageProgress,setStageProgress]=useState(null);
+  const [stageProgressMessage,setStageProgressMessage]=useState("");
+  const checkStageProgress=async()=>{
+    if(!uploadStagePreview||!assignmentReady||assignmentBusyRef.current)return;
+    const id=stageLookup.trim();
+    setStageProgress(null);setStageProgressMessage("");
+    assignmentBusyRef.current=true;setAssignmentBusy(true);
+    try{setStageProgress(await readAdminUploadProgress(getWorkPreviewClient(),currentUser,id));}
+    catch{setStageProgressMessage("가공 진행률을 확인할 수 없습니다. 작업 ID와 인증 상태를 확인하세요.");}
+    finally{assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
   const resetPasswordRef=useRef(null);
   const resetConfirmationRef=useRef(null);
   const [resetOperation,setResetOperation]=useState("");
@@ -744,6 +756,7 @@ function AdminPage({ currentUser, onBack }) {
     if(!uploadStagePreview||!assignmentReady||assignmentBusyRef.current||!selectedFile)return;
     if(!window.confirm("격리 환경에 원본만 임시 저장합니다. 가공 및 파일 배정은 실행하지 않습니다."))return;
     const id=crypto.randomUUID();
+    setStageLookup(id);setStageProgress(null);setStageProgressMessage("");
     assignmentBusyRef.current=true;setAssignmentBusy(true);setUploading(true);setStageMessage("임시 업로드 중 · "+id);
     try {
       await stageAdminWorkbook(getWorkPreviewClient(),currentUser,selectedFile,id);
@@ -1130,7 +1143,14 @@ function AdminPage({ currentUser, onBack }) {
               {uploadStagePreview && <div style={{display:"grid",gap:8,marginTop:10}}>
                 <button type="button" onClick={handleStageUpload} disabled={!assignmentReady||assignmentBusy||!selectedFile} style={ghostButton}>엑셀 임시 업로드</button>
                 <p role="status">{stageMessage}</p>
-                <small>격리 테스트: 원본 임시 저장만 수행합니다. 실제 가공과 작업자 배정은 실행되지 않습니다.</small>
+                <label>업로드 작업 ID <input aria-label="업로드 작업 ID" value={stageLookup} maxLength={36} disabled={assignmentBusy} onChange={e=>{setStageLookup(e.target.value);setStageProgress(null);setStageProgressMessage("");}}/></label>
+                <button type="button" disabled={!assignmentReady||assignmentBusy||!stageLookup.trim()} onClick={checkStageProgress} style={ghostButton}>가공 진행률 조회</button>
+                {assignmentReady&&stageProgress&&<div role="status">
+                  <progress aria-label="주소 가공 진행률" max={Math.max(1,stageProgress.total)} value={stageProgress.total===0&&["batches_complete","prepared"].includes(stageProgress.status)?1:stageProgress.processed}/>
+                  <p>주소 처리 {stageProgress.processed}/{stageProgress.total}건 · {{queued:"대기",processing:"가공 중",batches_complete:"주소 처리 완료 · 파일 준비 대기",prepared:"가공 파일 준비 완료 · 배정 전",needs_review:"관리자 확인 필요"}[stageProgress.status]}</p>
+                </div>}
+                <p role="status">{stageProgressMessage}</p>
+                <small>격리 테스트: 이 화면은 원본 임시 저장 및 읽기 전용 진행률 조회만 수행합니다. 실제 가공과 작업자 배정은 실행되지 않습니다.</small>
               </div>}
             </div>
 

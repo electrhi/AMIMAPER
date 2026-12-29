@@ -72,6 +72,9 @@ const XLSX = require("xlsx");
     if(u.pathname==="/storage/v1/object/excels/"+stagePath&&stagePath){
      assert.equal(adminAal,"aal2");assert.equal(req.method(),"POST");assert.equal(req.headers()["x-upsert"],"false");stageUploads++;return reply(200,{Key:"excels/"+stagePath});
     }
+    if(u.pathname==="/rest/v1/rpc/amimaper_upload_batch_progress"){
+     assert.equal(adminAal,"aal2");assert.equal(profileMode,"adminReadOnly");const p=req.postDataJSON();assert.deepEqual(Object.keys(p),["p_operation"]);if("incoming/secure/"+p.p_operation+".xlsx"!==stagePath)return reply(403,{message:"fixture denied"});return reply(200,{processed:35,total:371,status:"processing"});
+    }
     if(u.pathname==="/rest/v1/rpc/amimaper_confirm_upload_stage"){
      assert.equal(adminAal,"aal2");assert.equal("incoming/secure/"+req.postDataJSON().p_operation+".xlsx",stagePath);stageConfirms++;return reply(200,"staged");
     }
@@ -333,7 +336,15 @@ const XLSX = require("xlsx");
    await adminPage.getByRole("button",{name:"엑셀 임시 업로드",exact:true}).click();
    await adminPage.getByText(/임시 업로드 완료 · 가공 및 배정 대기/).waitFor();
    assert.equal(stageCalls,1);assert.equal(stageUploads,1);assert.equal(stageConfirms,1);assert(await adminPage.getByRole("button",{name:"엑셀 업로드 시작",exact:true}).isDisabled());
+   await adminPage.getByRole("button",{name:"가공 진행률 조회",exact:true}).click();
+   await adminPage.getByText("주소 처리 35/371건 · 가공 중",{exact:true}).waitFor();
+   const stageIdInput=adminPage.getByLabel("업로드 작업 ID",{exact:true});const stageId=await stageIdInput.inputValue();
+   await stageIdInput.fill("70000000-0000-0000-0000-000000000099");await adminPage.getByRole("button",{name:"가공 진행률 조회",exact:true}).click();
+   await adminPage.getByText("가공 진행률을 확인할 수 없습니다. 작업 ID와 인증 상태를 확인하세요.",{exact:true}).waitFor();
+   assert.equal(await adminPage.getByText("주소 처리 35/371건 · 가공 중",{exact:true}).count(),0);
+   await stageIdInput.fill(stageId);
    console.log("PASS actual administrator isolated upload stage without legacy processing");
+   console.log("PASS actual administrator read-only upload progress and denied result clearing");
    await adminPage.getByRole("button",{name:"상세 편집"}).click();
    await adminPage.getByText("사용자 편집",{exact:true}).waitFor();
    assert(await adminPage.getByLabel("아이디",{exact:true}).isDisabled());
