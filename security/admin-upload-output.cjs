@@ -47,4 +47,4 @@ async function prepareStagedUpload({rpc,openObject,createObject,lookup},operatio
  if(saved!==true)throw Error("PREPARATION_RESULT_UNCONFIRMED");
  return {operationId,status:result.p_status};
 }
-module.exports={prepareStagedUpload};
+module.exports={prepareStagedUpload,readExact};
