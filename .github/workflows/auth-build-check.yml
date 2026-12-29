@@ -27,6 +27,7 @@ jobs:
       VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_AUTH_MAP_PREVIEW: ${{ matrix.map_preview }}
       VITE_AMIMAPER_PASSWORD_RESET_PREVIEW: ${{ matrix.map_preview }}
+      VITE_AMIMAPER_UPLOAD_STAGE_PREVIEW: ${{ matrix.map_preview }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +50,7 @@ jobs:
       - run: node --experimental-default-type=module security/admin-assignment-check.mjs
       - run: node security/password-reset-service-check.mjs
       - run: node security/password-reset-http-check.mjs
+      - run: node --experimental-default-type=module security/admin-upload-preview-check.mjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
@@ -128,3 +130,6 @@ jobs:
           test "$(tail -n 1 security/password-reset-endpoint-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/password-reset-endpoint-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-password-reset-endpoint-assert.sql
+          test "$(tail -n 1 security/admin-upload-stage-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-stage-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-stage-assert.sql

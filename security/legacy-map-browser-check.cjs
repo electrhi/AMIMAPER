@@ -14,6 +14,7 @@ const XLSX = require("xlsx");
   const writes=[],statuses=new Map(),custom=new Map(),markerWrites=[];
   let rejectStatus=true,emptyStatus=false;
   let resetCalls=0,resetStatusCalls=0,lastResetOp="",resetOutcome="pending_review";
+  let stagePath="",stageCalls=0,stageUploads=0,stageConfirms=0;
   let managedProfile={worker_type:"모뎀작업자",can_view_others:false,Group:1,category:2},profileEdits=0;
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
@@ -65,6 +66,16 @@ const XLSX = require("xlsx");
      const {password,...p}=account;
      return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="adminReadOnly"?"":profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:["admin","adminReadOnly"].includes(profileMode)?"관리자":p.worker_type}]);
     }
+    if(u.pathname==="/rest/v1/rpc/amimaper_reserve_upload_stage"){
+     assert.equal(profileMode,"adminReadOnly");assert.equal(adminAal,"aal2");const p=req.postDataJSON();assert.equal(p.p_file,"stage-fixture.xlsx");assert(p.p_bytes>0);stagePath="incoming/secure/"+p.p_operation+".xlsx";stageCalls++;return reply(200,stagePath);
+    }
+    if(u.pathname==="/storage/v1/object/excels/"+stagePath&&stagePath){
+     assert.equal(adminAal,"aal2");assert.equal(req.method(),"POST");assert.equal(req.headers()["x-upsert"],"false");stageUploads++;return reply(200,{Key:"excels/"+stagePath});
+    }
+    if(u.pathname==="/rest/v1/rpc/amimaper_confirm_upload_stage"){
+     assert.equal(adminAal,"aal2");assert.equal("incoming/secure/"+req.postDataJSON().p_operation+".xlsx",stagePath);stageConfirms++;return reply(200,"staged");
+    }
+    if(u.pathname==="/functions/v1/process-excel-upload")throw Error("Legacy processor called from secure map");
     if(u.pathname==="/functions/v1/amimaper-password-reset-preview"){
      assert.equal(profileMode,"adminReadOnly");assert.equal(req.headers().authorization,"Bearer "+jwt2);assert.equal(req.method(),"POST");
      const p=req.postDataJSON();
@@ -318,6 +329,11 @@ const XLSX = require("xlsx");
    await adminPage.getByLabel("MFA 인증 코드").fill("123456");
    await adminPage.getByRole("button",{name:"파일 배정 MFA 인증"}).click();
    await adminPage.getByText("파일 배정 인증 완료",{exact:true}).waitFor();
+   await adminPage.locator("#admin-upload-input").setInputFiles({name:"stage-fixture.xlsx",mimeType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",buffer:workbook});
+   await adminPage.getByRole("button",{name:"엑셀 임시 업로드",exact:true}).click();
+   await adminPage.getByText(/임시 업로드 완료 · 가공 및 배정 대기/).waitFor();
+   assert.equal(stageCalls,1);assert.equal(stageUploads,1);assert.equal(stageConfirms,1);assert(await adminPage.getByRole("button",{name:"엑셀 업로드 시작",exact:true}).isDisabled());
+   console.log("PASS actual administrator isolated upload stage without legacy processing");
    await adminPage.getByRole("button",{name:"상세 편집"}).click();
    await adminPage.getByText("사용자 편집",{exact:true}).waitFor();
    assert(await adminPage.getByLabel("아이디",{exact:true}).isDisabled());

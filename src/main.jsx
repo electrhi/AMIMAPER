@@ -6,6 +6,7 @@ import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
 import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
 import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
+import { stageAdminWorkbook } from "./admin-upload-preview.js";
 import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
 import { invalidateExcelCache } from "./excel-cache.js";
 const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
@@ -335,6 +336,8 @@ function AdminPage({ currentUser, onBack }) {
   const [assignmentBusy,setAssignmentBusy] = useState(false);
   const assignmentBusyRef = useRef(false);
   const passwordResetPreview=readOnly && import.meta.env.VITE_AMIMAPER_PASSWORD_RESET_PREVIEW==="true";
+  const uploadStagePreview=readOnly && import.meta.env.VITE_AMIMAPER_UPLOAD_STAGE_PREVIEW==="true";
+  const [stageMessage,setStageMessage]=useState("");
   const resetPasswordRef=useRef(null);
   const resetConfirmationRef=useRef(null);
   const [resetOperation,setResetOperation]=useState("");
@@ -737,6 +740,18 @@ function AdminPage({ currentUser, onBack }) {
     }));
   };
 
+  const handleStageUpload = async () => {
+    if(!uploadStagePreview||!assignmentReady||assignmentBusyRef.current||!selectedFile)return;
+    if(!window.confirm("격리 환경에 원본만 임시 저장합니다. 가공 및 파일 배정은 실행하지 않습니다."))return;
+    const id=crypto.randomUUID();
+    assignmentBusyRef.current=true;setAssignmentBusy(true);setUploading(true);setStageMessage("임시 업로드 중 · "+id);
+    try {
+      await stageAdminWorkbook(getWorkPreviewClient(),currentUser,selectedFile,id);
+      setStageMessage("임시 업로드 완료 · 가공 및 배정 대기 · "+id);
+    } catch {setStageMessage("임시 업로드 결과 미확인 · 작업 ID "+id+" · 관리자 확인 필요");}
+    finally {setSelectedFile(null);const input=document.getElementById("admin-upload-input");if(input)input.value="";setUploading(false);assignmentBusyRef.current=false;setAssignmentBusy(false);}
+  };
+
   const handleUpload = async () => {
     if (readOnly) return;
     if (!selectedFile) {
@@ -1101,7 +1116,7 @@ function AdminPage({ currentUser, onBack }) {
                 </div>
                 <input
                   id="admin-upload-input"
-                  disabled={readOnly}
+                  disabled={readOnly && (!uploadStagePreview || !assignmentReady || assignmentBusy)}
                   type="file"
                   accept=".xlsx"
                   onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
@@ -1112,6 +1127,11 @@ function AdminPage({ currentUser, onBack }) {
               <button onClick={handleUpload} disabled={readOnly || uploading} style={primaryButton}>
                 {uploading ? "업로드 처리 중..." : "엑셀 업로드 시작"}
               </button>
+              {uploadStagePreview && <div style={{display:"grid",gap:8,marginTop:10}}>
+                <button type="button" onClick={handleStageUpload} disabled={!assignmentReady||assignmentBusy||!selectedFile} style={ghostButton}>엑셀 임시 업로드</button>
+                <p role="status">{stageMessage}</p>
+                <small>격리 테스트: 원본 임시 저장만 수행합니다. 실제 가공과 작업자 배정은 실행되지 않습니다.</small>
+              </div>}
             </div>
 
             <div style={{ ...cardStyle, padding: isMobileAdmin ? 16 : 20 }}>
