@@ -51,6 +51,7 @@ jobs:
       - run: node security/password-reset-service-check.mjs
       - run: node security/password-reset-http-check.mjs
       - run: node --experimental-default-type=module security/admin-upload-preview-check.mjs
+      - run: node security/admin-upload-validation-check.cjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
@@ -133,3 +134,6 @@ jobs:
           test "$(tail -n 1 security/admin-upload-stage-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-stage-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-stage-assert.sql
+          test "$(tail -n 1 security/admin-upload-validation-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-validation-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-validation-assert.sql
