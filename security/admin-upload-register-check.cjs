@@ -1,0 +1,20 @@
+const assert=require("node:assert/strict"),XLSX=require("xlsx"),{createHash}=require("node:crypto");
+const {registerPreparedUpload}=require("./admin-upload-register.cjs");
+const op="70000000-0000-0000-0000-000000000001",prefix="incoming/secure/"+op,file="new.xlsx",cacheName="geoCache_"+file+".json",workbook=prefix+"/prepared.xlsx",cachePath=prefix+"/geoCache.json";
+const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([["계기번호","주소","lat","lng"],["00001","가상",36,127],["00002","미좌표","",""]]),"fixture");
+const bytes=XLSX.write(wb,{type:"buffer",bookType:"xlsx"}),cache=Buffer.from("{}"),sha=b=>createHash("sha256").update(b).digest("hex");
+(async()=>{
+ let objects,calls,claim,failCache,wrongDigest,conflict,lostFinish;
+ const reset=()=>{objects=new Map([["a.xlsx",Buffer.from("existing")],[workbook,bytes],[cachePath,cache]]);calls=[];failCache=wrongDigest=conflict=lostFinish=false;};
+ const rpc=async(name,p)=>{calls.push(name);assert.equal(p.p_operation,op);if(name.includes("claim")){if(conflict)throw Error("collision");claim=p.p_claim;return {operation_id:op,claim_id:claim,file_name:file,workbook_path:workbook,cache_path:cachePath,workbook_bytes:bytes.length,cache_bytes:cache.length,workbook_sha:wrongDigest?"0".repeat(64):sha(bytes),cache_sha:sha(cache),inventory_count:2};}assert.equal(p.p_claim,claim);if(name.includes("generation"))return 2;if(name.includes("finish")){assert.equal(p.p_generation,2);assert.equal(p.p_rows.length,2);assert.equal(p.p_rows[0].meter_id,"00001");assert.equal(p.p_rows[1].no_coord,true);return lostFinish?null:file;}return !lostFinish;};
+ const openObject=async(bucket,path)=>{assert.equal(bucket,"excels");const data=objects.get(path);if(!data)throw Error("missing");return (async function*(){yield data;})();};
+ const createObject=async(bucket,path,data,opts)=>{assert.equal(bucket,"excels");assert([file,cacheName].includes(path));assert.equal(opts.upsert,false);assert(!objects.has(path));if(path===cacheName&&failCache)throw Error("failure");objects.set(path,Buffer.from(data));return {path};};
+ const run=()=>registerPreparedUpload({rpc,openObject,createObject},op);
+ const unchanged=()=>{assert.equal(objects.get("a.xlsx").toString(),"existing");assert(objects.get(workbook).equals(bytes));assert(objects.get(cachePath).equals(cache));};
+ reset();assert.deepEqual(await run(),{operationId:op,status:"registered",fileName:file});assert(objects.get(file).equals(bytes));assert(objects.get(cacheName).equals(cache));unchanged();
+ reset();conflict=true;await assert.rejects(run(),/collision/);assert.equal(objects.size,3);unchanged();
+ reset();wrongDigest=true;assert.equal((await run()).status,"needs_review");assert.equal(objects.size,3);unchanged();
+ reset();failCache=true;assert.equal((await run()).status,"needs_review");assert(objects.has(file));assert(!objects.has(cacheName));assert(!calls.includes("amimaper_finish_upload_registration"));unchanged();
+ reset();lostFinish=true;await assert.rejects(run(),/REGISTRATION_RESULT_UNCONFIRMED/);unchanged();
+ console.log("PASS prepared registration adapter: no overwrite, inventory parity, partial failure and uncertain commit");
+})().catch(e=>{console.error(e);process.exitCode=1;});
