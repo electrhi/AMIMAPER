@@ -44,9 +44,9 @@ function planWorkbook(bytes,validation){
 async function prepareNextBatch(plan,lookup){
  if(!plan||!Array.isArray(plan.pendingAddresses)||typeof lookup!=="function")throw Error("INVALID_PLAN");
  const batch=plan.pendingAddresses.slice(0,BATCH_SIZE),geoCache=Object.assign(Object.create(null),plan.geoCache);
- let index=0;
+ let index=0,fatalLookup=null;
  await Promise.all(Array.from({length:Math.min(MAX_CONCURRENCY,batch.length)},async()=>{
-  while(index<batch.length){
+  while(!fatalLookup&&index<batch.length){
    const address=batch[index++];
    try{
     const entry=await lookup(address);
@@ -54,9 +54,14 @@ async function prepareNextBatch(plan,lookup){
     const lat=parseFiniteNumber(entry.lat),lng=parseFiniteNumber(entry.lng);
     if(Math.abs(lat)>90||Math.abs(lng)>180)continue;
     geoCache[address]={lat:safeStr(entry.lat),lng:safeStr(entry.lng),road_address:safeStr(entry.road_address),building_name:safeStr(entry.building_name),building_source:safeStr(entry.building_source),...(entry.place_meta&&typeof entry.place_meta==="object"?{place_meta:entry.place_meta}:{})};
-   }catch{/* individual address lookup failure preserves existing behavior */}
+   }catch(error){
+    // Ordinary per-address failures stay unresolved. A provider/system failure
+    // must not commit the entire batch as attempted/no-coordinate.
+    if(error?.code==="GEOCODER_UNAVAILABLE")fatalLookup=error;
+   }
   }
  }));
+ if(fatalLookup)throw fatalLookup;
  return {...plan,geoCache,pendingAddresses:plan.pendingAddresses.slice(batch.length)};
 }
 function renderPreparedWorkbook(plan){

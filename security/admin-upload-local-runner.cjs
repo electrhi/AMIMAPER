@@ -2,6 +2,7 @@
 // Explicit one-step invocation; no deployment, public endpoint or scheduler.
 const {randomUUID}=require("node:crypto");
 const {advanceUploadPipeline}=require("./admin-upload-pipeline.cjs");
+const {createKakaoLookup}=require("./admin-upload-kakao.cjs");
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RPC=new Set([
  "amimaper_begin_upload_dispatch","amimaper_finish_upload_dispatch","amimaper_upload_next_step",
@@ -63,9 +64,9 @@ function createLocalAdapters(env,operationId){
   if(data?.Key!=="excels/"+path)throw Error("OBJECT_WRITE_UNCONFIRMED");
   return {path};
  }
- // Deliberately no lookup implementation here. The runner must not consume
- // address batches using synthetic/absent geocoding or send real addresses out.
- return {rpc,openObject,createObject};
+ // Disabled unless the local operator explicitly confirms test-only data.
+ const lookup=createKakaoLookup(env);
+ return {rpc,openObject,createObject,...(lookup?{lookup}:{})};
 }
 async function runOneLocalStep(adapters,operationId){
  operation(operationId);

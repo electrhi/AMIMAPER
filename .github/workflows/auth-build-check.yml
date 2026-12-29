@@ -59,6 +59,7 @@ jobs:
       - run: node security/admin-upload-register-check.cjs
       - run: node security/admin-upload-pipeline-check.cjs
       - run: node security/admin-upload-local-runner-check.cjs
+      - run: node security/admin-upload-kakao-check.cjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
