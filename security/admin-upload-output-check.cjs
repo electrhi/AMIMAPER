@@ -1,0 +1,26 @@
+const assert=require("node:assert/strict");
+const XLSX=require("xlsx"),{createHash}=require("node:crypto");
+const {prepareStagedUpload}=require("./admin-upload-output.cjs");
+const {validateWorkbook}=require("./workbook-preflight.cjs");
+const sha=b=>createHash("sha256").update(b).digest("hex");
+const op="30000000-0000-0000-0000-000000000001",prefix="incoming/secure/"+op,source=prefix+".xlsx",workbook=prefix+"/prepared.xlsx",cache=prefix+"/geoCache.json";
+const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet([["계기번호","주소","위도","경도","모뎀MAC"],["00001","가상 주소",36,127,"001122334455"],["00002","미좌표","","","AABBCCDDEEFF"]]),"fixture");
+const bytes=XLSX.write(wb,{type:"buffer",bookType:"xlsx"});
+const baseline=new Map([["a.xlsx",Buffer.from("existing-workbook")],["geoCache_a.xlsx.json",Buffer.from("existing-cache")],[source,bytes]]);
+(async()=>{
+ let objects,calls,wrongPath,failCache,corruptCache,sourceChanged,finishFail,reads;
+ const reset=()=>{objects=new Map(baseline);calls=[];wrongPath=failCache=corruptCache=sourceChanged=finishFail=false;reads=0;};
+ const rpc=async(name,args)=>{calls.push([name,args]);return name.includes("claim")?{operation_id:op,claim_id:args.p_claim,source_path:source,source_bytes:bytes.length,source_sha256:sha(bytes),inventory_count:validateWorkbook(bytes,bytes.length).inventoryCount,workbook_path:wrongPath?"a.xlsx":workbook,cache_path:cache}:!finishFail;};
+ const openObject=async(bucket,path)=>{assert.equal(bucket,"excels");const b=objects.get(path);if(!b)throw Error("missing");const data=path===source&&++reads===2&&sourceChanged?Buffer.alloc(b.length):b;return (async function*(){yield data;})();};
+ const createObject=async(bucket,path,data,opts)=>{assert.equal(bucket,"excels");assert([workbook,cache].includes(path));assert.equal(opts.upsert,false);assert(!objects.has(path));if(path===cache&&failCache)throw Error("fixture write failure");objects.set(path,path===cache&&corruptCache?Buffer.alloc(data.length):Buffer.from(data));return {path};};
+ const run=()=>prepareStagedUpload({rpc,openObject,createObject,lookup:async()=>null},op);
+ const unchanged=()=>{for(const [p,b] of baseline)assert(objects.get(p).equals(b));};
+ const status=()=>calls.at(-1)[1].p_status;
+ reset();assert.equal((await run()).status,"prepared");assert.equal(status(),"prepared");assert.equal(calls.at(-1)[1].p_workbook_sha,sha(objects.get(workbook)));assert.equal(calls.at(-1)[1].p_cache_sha,sha(objects.get(cache)));unchanged();
+ reset();wrongPath=true;await assert.rejects(run(),/CLAIM_UNCONFIRMED/);assert.equal(objects.size,3);
+ reset();failCache=true;assert.equal((await run()).status,"needs_review");assert(objects.has(workbook));assert(!objects.has(cache));assert.equal(calls.at(-1)[1].p_workbook_sha,null);unchanged();
+ reset();corruptCache=true;assert.equal((await run()).status,"needs_review");unchanged();
+ reset();sourceChanged=true;assert.equal((await run()).status,"needs_review");assert.equal(objects.size,3);unchanged();
+ reset();finishFail=true;await assert.rejects(run(),/PREPARATION_RESULT_UNCONFIRMED/);assert.equal(calls.length,2);unchanged();
+ console.log("PASS immutable prepared workbook/cache pair, read-back digest, partial failure and unchanged source/root objects");
+})().catch(e=>{console.error(e);process.exitCode=1;});
