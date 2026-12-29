@@ -57,6 +57,7 @@ jobs:
       - run: node security/admin-upload-batch-check.cjs
       - run: node security/admin-upload-finalize-check.cjs
       - run: node security/admin-upload-register-check.cjs
+      - run: node security/admin-upload-pipeline-check.cjs
       - run: npm run build
       - run: test -s dist/index.html
       - run: npm install --no-save --no-package-lock playwright@1.58.2
@@ -154,3 +155,6 @@ jobs:
           test "$(tail -n 1 security/admin-upload-register-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-register-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-register-assert.sql
+          test "$(tail -n 1 security/admin-upload-pipeline-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-pipeline-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-pipeline-assert.sql
