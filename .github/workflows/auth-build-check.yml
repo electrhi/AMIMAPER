@@ -163,3 +163,46 @@ jobs:
           test "$(tail -n 1 security/admin-upload-dispatch-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-dispatch-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-dispatch-assert.sql
+  local-supabase-upload:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      AMIMAPER_ISOLATED_STACK_TEST: "true"
+      SUPABASE_ACCESS_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-audit --no-fund
+      - uses: supabase/setup-cli@v3
+        with:
+          version: 2.122.1
+      - name: Start fresh disposable Supabase stack
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/amimaper-local-stack"
+          cd "$RUNNER_TEMP/amimaper-local-stack"
+          supabase --version
+          supabase init --help >/dev/null
+          supabase start --help >/dev/null
+          supabase status --help >/dev/null
+          supabase stop --help >/dev/null
+          supabase init
+          supabase start > "$RUNNER_TEMP/amimaper-local-start.log" 2>&1 || { echo "Local stack startup failed"; exit 1; }
+          umask 077
+          supabase status -o json > "$RUNNER_TEMP/amimaper-local-status.json"
+      - name: Test real Auth, Storage and REST upload pipeline
+        run: node security/local-supabase-upload-check.cjs "$RUNNER_TEMP/amimaper-local-status.json"
+      - name: Stop disposable stack
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/amimaper-local-stack/supabase" ]; then
+            cd "$RUNNER_TEMP/amimaper-local-stack"
+            supabase stop --no-backup > /dev/null 2>&1
+          fi
+          rm -f "$RUNNER_TEMP/amimaper-local-status.json" "$RUNNER_TEMP/amimaper-local-start.log"
