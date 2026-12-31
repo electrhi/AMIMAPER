@@ -1,0 +1,52 @@
+// Disposable integration only: no actual administrator or password export.
+const assert=require("node:assert/strict");
+const {randomUUID,randomBytes}=require("node:crypto");
+const {createClient}=require("@supabase/supabase-js");
+async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}){
+ assert.equal(process.env.AMIMAPER_ISOLATED_STACK_TEST,"true");
+ assert.equal(api,"http://127.0.0.1:54321");
+ const {legacyIdPreviewEmail,signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
+ const target="fixture-first-admin",second="fixture-second-admin",operation=randomUUID(),password=randomBytes(24).toString("hex");
+ const q=x=>"'"+String(x).replace(/'/g,"''")+"'";
+ const client=createClient(api,anonKey,options),anon=createClient(api,anonKey,options);
+ let authId;
+ const jobState=()=>sql("SELECT state FROM amimaper_private.auth_admin_bootstrap WHERE singleton;");
+ const reserve=(id,op)=>"SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.reserve_admin_bootstrap("+q(id)+","+q(op)+");";
+ const denyReservation=(id,op)=>sql("SET amimaper.reviewed_cutover='approved-isolated-test'; DO $fixture$ BEGIN PERFORM amimaper_private.reserve_admin_bootstrap("+q(id)+","+q(op)+"); RAISE EXCEPTION 'Unexpected bootstrap reservation'; EXCEPTION WHEN SQLSTATE '55000' THEN NULL; END $fixture$;");
+ try{
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"0");
+  for(const role of ["anon","authenticated","service_role","authenticator"]){
+   assert.equal(sql("SELECT has_function_privilege("+q(role)+",'amimaper_private.reserve_admin_bootstrap(text,uuid)','EXECUTE');"),"f");
+   assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.auth_admin_bootstrap','SELECT');"),"f");
+  }
+  sql("INSERT INTO public.users(id,data_file,worker_type,can_view_others,info,password) VALUES("+q(target)+",'','관리자',false,'OFF','legacy-fixture'),("+q(second)+",'','관리자',false,'OFF','legacy-fixture');");
+  const alias=sql(reserve(target,operation));
+  assert.equal(alias,await legacyIdPreviewEmail(target));assert.equal(jobState(),"pending");
+  denyReservation(second,randomUUID());
+  const created=expect(await service.auth.admin.createUser({email:alias,password,email_confirm:true,app_metadata:{amimaper_admin_bootstrap_operation:operation}}));
+  authId=created.user.id;
+  expect(await signInWithLegacyIdPreview(client,target,password));
+  assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
+  assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})).error?.code,"42501");
+  assert((await anon.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})).error);
+  const factor=expect(await client.auth.mfa.enroll({factorType:"totp",friendlyName:"bootstrap-fixture"}));
+  if(Date.now()%30000>27000)await new Promise(r=>setTimeout(r,31000-Date.now()%30000));
+  expect(await client.auth.mfa.challengeAndVerify({factorId:factor.id,code:totp(factor.totp.secret)}));
+  assert.equal(expect(await client.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
+  assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:randomUUID()})).error?.code,"42501");
+  assert.equal(expect(await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})),true);
+  assert.equal(jobState(),"linked");
+  const p=expect(await client.rpc("amimaper_auth_profile"));
+  assert.equal(p.length,1);assert.equal(p[0].id,target);assert.equal(p[0].worker_type,"관리자");
+  assert((await client.from("users").select("password")).error);
+  assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})).error?.code,"42501");
+  denyReservation(second,randomUUID());
+  console.log("PASS actual one-time owner-reserved first administrator bootstrap, MFA-gated link, duplicate denial and credential isolation");
+ }finally{
+  await client.auth.signOut({scope:"local"});
+  sql("DELETE FROM public.users WHERE id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.auth_admin_bootstrap WHERE singleton;");
+  if(authId)expect(await service.auth.admin.deleteUser(authId));
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"0");
+ }
+}
+module.exports={checkAdminBootstrap};
