@@ -328,6 +328,59 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
    assert.equal(sql("SELECT cron.unschedule("+job+"::bigint);"),"t");
   }
   assert.equal(sql("SELECT count(*) FROM cron.job WHERE jobname='amimaper-storage-webhook';"),"0");
+  // A scoped rollback/recovery drill: stop automatic dispatch, change only
+  // synthetic Storage data, then back up the pending queue and existing records.
+  // pg_dump/pg_restore operate only inside the previously verified CI container.
+  expect(await bucket.update(file,second,{contentType:mime,upsert:false}));
+  assert.equal(outbox().state,"pending");assert.equal(outbox().attempts,0);
+  const pausedRequests=requests;
+  await new Promise(r=>setTimeout(r,6000));
+  assert.equal(requests,pausedRequests,"Stopped cron must not dispatch new work");
+  assert.deepEqual(inventory(),[]);
+  const paused=outbox();
+  const tables=["public.users","public.meters","public.custom_markers","public.excel_files","amimaper_private.meter_inventory","amimaper_private.inventory_generation","amimaper_private.storage_webhook_outbox"];
+  // Compare row multisets without exposing fixture row data or passwords.
+  const digestQuery="SELECT jsonb_build_object("+tables.map(t=>quote(t)+",(SELECT jsonb_build_object('count',count(*),'digest',md5(coalesce(string_agg(to_jsonb(x)::text,E'\\n' ORDER BY to_jsonb(x)::text),''))) FROM "+t+" x)").join(",")+");";
+  const originalDigest=JSON.parse(sql(digestQuery));
+  const archive="/tmp/amimaper-cutover-fixture.dump",restoreDb="amimaper_restore_fixture";
+  function backupTool(args,input){
+   const p=spawnSync("docker",["exec","-i",ids[0],...args],{input,encoding:"utf8",timeout:30000,maxBuffer:2*1024*1024});
+   if(p.status!==0)throw Error("Disposable backup/restore command failed: "+args[0]+" (exit "+String(p.status)+")");
+   return p.stdout.trim();
+  }
+  assert.equal(fixtureAdmin("SELECT count(*) FROM pg_database WHERE datname='"+restoreDb+"';"),"0");
+  try{
+   backupTool(["sh","-c","umask 077; exec pg_dump -U supabase_admin -d postgres --format=custom --file="+archive+" "+tables.map(t=>"--table="+t).join(" ")]);
+   fixtureAdmin("CREATE DATABASE "+restoreDb+";");
+   backupTool(["psql","-U","supabase_admin","-d",restoreDb,"-X","-q","-v","ON_ERROR_STOP=1"],"CREATE SCHEMA amimaper_private;");
+   // Restore table definitions and data, not application policies, functions
+   // or managed schemas. This is intentionally a scoped data recovery drill.
+   backupTool(["pg_restore","-U","supabase_admin","-d",restoreDb,"--exit-on-error","--no-owner","--no-privileges","--section=pre-data","--section=data",archive]);
+   const recoveredDigest=JSON.parse(backupTool(["psql","-U","supabase_admin","-d",restoreDb,"-X","-q","-A","-t","-v","ON_ERROR_STOP=1"],digestQuery));
+   assert.deepEqual(recoveredDigest,originalDigest,"Restored selected table data differs");
+   assert.deepEqual(outbox(),paused,"Backup must not consume the pending event");
+   assert.equal(snapshotExisting(),baseline,"Backup changed pre-existing records");
+   console.log("PASS actual pg_dump/pg_restore selected application and outbox data in separate disposable database");
+  }finally{
+   fixtureAdmin("DROP DATABASE IF EXISTS "+restoreDb+";");
+   backupTool(["rm","-f",archive]);
+  }
+  // Restart only the named candidate job. Pending data must reconcile without
+  // restoring old production rows or rewriting the source Storage object.
+  const resumedJob=sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_schedule('5 seconds');");
+  assert(resumedJob&&Array.from(resumedJob).every(c=>c>="0"&&c<="9"));
+  try{
+   const deadline=Date.now()+40000;
+   while(outbox().state!=="done"&&Date.now()<deadline)await new Promise(r=>setTimeout(r,300));
+   assert.equal(outbox().state,"done","Resumed cron must consume pending event");
+   assert.equal(outbox().attempts,1);
+   assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+   assert((await download(file)).equals(second),"Pause/resume must not rewrite source bytes");
+   assert.equal(snapshotExisting(),baseline);
+  }finally{
+   assert.equal(sql("SELECT cron.unschedule("+resumedJob+"::bigint);"),"t");
+  }
+  console.log("PASS scheduler stop, pending-event preservation, restart recovery and source bytes unchanged");
   expect(await bucket.remove([file]));
   assert.equal(outbox().state,"pending");
   assert.equal(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_scheduler_tick();"),"1");
