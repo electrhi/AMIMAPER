@@ -40,6 +40,7 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   assert.equal(expect(await client.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
   assert.equal((await confirm(client,randomUUID())).error?.code,"42501");
   assert.equal(expect(await confirm(client,op)),true);assert.equal(state(op),"linked");
+  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target:ids[0],initialPassword:password});
   assert.equal(expect(await client.rpc("amimaper_auth_profile"))[0].id,ids[0]);
   assert.equal((await confirm(client,op)).error?.code,"42501");
   assert((await client.from("users").select("password")).error);
