@@ -97,11 +97,20 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
  assert.equal(snapshotExisting(),baseline,"Existing records or other dataset generations changed");
  console.log("PASS real Storage cache event, concurrent snapshot change, late event, deletion and preservation of existing datasets");
  // Separate real HTTP delivery phase, retaining all direct-relay assertions above.
- // Local runner only: the database client address must be a private interface
- // on this runner (the Docker bridge gateway), never an arbitrary remote host.
+ // Discover the gateway of the actual disposable database container.
+ // Do not assume the SQL client peer is the Docker bridge interface.
  const http=require("node:http"),os=require("node:os");
- const host=sql("SELECT host(inet_client_addr());");
- assert(/^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)/.test(host)&&Object.values(os.networkInterfaces()).flat().some(i=>i.address===host),"Expected local Docker bridge");
+ const {execFileSync}=require("node:child_process");
+ const docker=(...args)=>execFileSync("docker",args,{encoding:"utf8",timeout:10000}).trim();
+ const ids=docker("ps","--filter","publish=54322","--format","{{.ID}}").split("\n").filter(Boolean);
+ assert.equal(ids.length,1,"Expected one local database container on port 54322");
+ const dbInfo=JSON.parse(docker("inspect",ids[0]))[0];
+ assert(dbInfo.Name.startsWith("/supabase_db_"),"Unexpected database container");
+ const addresses=Object.values(os.networkInterfaces()).flat().map(i=>i.address);
+ const isPrivate=ip=>{const a=String(ip).split(".").map(Number);return a.length===4&&a.every(n=>Number.isInteger(n)&&n>=0&&n<=255)&&(a[0]===10||(a[0]===172&&a[1]>=16&&a[1]<=31)||(a[0]===192&&a[1]===168));};
+ const host=Object.values(dbInfo.NetworkSettings.Networks).map(n=>n.Gateway).find(ip=>isPrivate(ip)&&addresses.includes(ip));
+ assert(host,"Expected private Docker gateway on local runner");
+ console.log("PASS isolated database Docker gateway discovery");
  let fail=false,requests=0;
  const server=http.createServer(async(req,res)=>{
   try{
@@ -124,14 +133,14 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   sql("CREATE EXTENSION IF NOT EXISTS pg_net; CREATE TABLE amimaper_private.fixture_http_attempts(event_id bigint NOT NULL,request_id bigint NOT NULL); ALTER TABLE amimaper_private.fixture_http_attempts ENABLE ROW LEVEL SECURITY; REVOKE ALL ON amimaper_private.fixture_http_attempts FROM PUBLIC,anon,authenticated,service_role;");
   // Relay after capture, in the same Storage transaction. The pg_net worker
   // dispatches only after commit. Staged paths do not enter the HTTP queue.
-  sql("CREATE FUNCTION amimaper_private.fixture_send_http() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $ BEGIN IF coalesce(NEW.payload->'record'->>'name',NEW.payload->'old_record'->>'name') IN ('webhook-fixture.xlsx','geoCache_webhook-fixture.xlsx.json') THEN INSERT INTO amimaper_private.fixture_http_attempts VALUES(NEW.id,net.http_post(url:="+quote(url)+",body:=NEW.payload,headers:="+headers+",timeout_milliseconds:=15000)); END IF; RETURN NULL; END $; REVOKE ALL ON FUNCTION amimaper_private.fixture_send_http() FROM PUBLIC,anon,authenticated,service_role; CREATE TRIGGER fixture_send_http AFTER INSERT ON amimaper_private.fixture_storage_events FOR EACH ROW EXECUTE FUNCTION amimaper_private.fixture_send_http();");
+  sql("CREATE FUNCTION amimaper_private.fixture_send_http() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $fixture$ BEGIN IF coalesce(NEW.payload->'record'->>'name',NEW.payload->'old_record'->>'name') IN ('webhook-fixture.xlsx','geoCache_webhook-fixture.xlsx.json') THEN INSERT INTO amimaper_private.fixture_http_attempts VALUES(NEW.id,net.http_post(url:="+quote(url)+",body:=NEW.payload,headers:="+headers+",timeout_milliseconds:=15000)); END IF; RETURN NULL; END $fixture$; REVOKE ALL ON FUNCTION amimaper_private.fixture_send_http() FROM PUBLIC,anon,authenticated,service_role; CREATE TRIGGER fixture_send_http AFTER INSERT ON amimaper_private.fixture_storage_events FOR EACH ROW EXECUTE FUNCTION amimaper_private.fixture_send_http();");
   const latest=()=>sql("SELECT coalesce(max(request_id),0) FROM amimaper_private.fixture_http_attempts;");
   async function result(id,code){
-   assert(/^\\d+$/.test(id)&&id!=="0");
+   assert(String(id).length>0&&Array.from(String(id)).every(c=>c>="0"&&c<="9")&&id!=="0","Invalid pg_net request ID");
    const deadline=Date.now()+25000;
    while(Date.now()<deadline){
     const row=sql("SELECT jsonb_build_object('status',status_code,'timed_out',timed_out,'error',error_msg) FROM net._http_response WHERE id="+id+";");
-    if(row){const data=JSON.parse(row);assert.equal(data.status,code);assert(!data.timed_out&&!data.error);return;}
+    if(row){const data=JSON.parse(row);assert.equal(data.status,code,"Unexpected pg_net HTTP status; timeout="+Boolean(data.timed_out)+" transport error="+Boolean(data.error));assert(!data.timed_out&&!data.error,"pg_net transport failed");return;}
     await new Promise(r=>setTimeout(r,200));
    }
    throw Error("Fixture pg_net HTTP response deadline exceeded");
