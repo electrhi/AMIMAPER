@@ -14,14 +14,14 @@ async function bounded(res,max){
  for await(const chunk of res.body){size+=chunk.byteLength;if(size>max)throw Error("BODY_LIMIT");parts.push(Buffer.from(chunk));}
  return Buffer.concat(parts,size);
 }
-function createLocalWebhook({api,key,secret}){
+function createLocalWebhook({api,key,secret,fetchImpl=fetch}){
  if(process.env.AMIMAPER_ISOLATED_STACK_TEST!=="true"||api!=="http://127.0.0.1:54321")throw Error("ISOLATED_ONLY");
  if(typeof secret!=="string"||secret.length<32||secret.length>256||typeof key!=="string"||key.length>8192)throw Error("INVALID_CONFIG");
  let claims;try{claims=JSON.parse(Buffer.from(key.split(".")[1],"base64url").toString("utf8"));}catch{throw Error("INVALID_SERVICE_KEY");}
  if(claims.role!=="service_role")throw Error("INVALID_SERVICE_KEY");
  let busy=false;
  async function request(path,init={}){
-  const res=await fetch(api+path,{...init,headers:{apikey:key,authorization:"Bearer "+key,...init.headers},redirect:"error",signal:AbortSignal.timeout(10000)});
+  const res=await fetchImpl(api+path,{...init,headers:{apikey:key,authorization:"Bearer "+key,...init.headers},redirect:"error",signal:AbortSignal.timeout(10000)});
   if(!res.ok){await res.body?.cancel();throw Error("UPSTREAM_FAILURE");}return res;
  }
  async function rpc(name,args){

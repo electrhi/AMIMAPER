@@ -397,8 +397,38 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
   const existence=require("node:fs").readFileSync(require("node:path").join(__dirname,"storage-webhook-existence-candidate.sql"),"utf8").trimEnd();
   assert(existence.endsWith("ROLLBACK;"));
   sql("SET amimaper.reviewed_cutover='approved-isolated-test';\n"+existence.slice(0,-9)+"COMMIT;");
-  for(const client of [admin,worker])assert.equal((await client.rpc("amimaper_webhook_object_exists",{p_name:file})).error?.code,"42501");
-  const adapterServer=http.createServer({requestTimeout:20000,headersTimeout:10000},require("./storage-webhook-server-candidate.cjs").createLocalWebhook({api,key:serviceKey,secret}));
+  // A newly installed RPC is not necessarily visible in the REST schema cache.
+  // Confirm SQL privileges, then a positive service control, before testing denial.
+  for(const role of ["anon","authenticated","authenticator","service_role"]){
+   assert.equal(sql("SELECT has_function_privilege('"+role+"','public.amimaper_webhook_object_exists(text)','EXECUTE');"),role==="service_role"?"t":"f");
+  }
+  sql("NOTIFY pgrst, 'reload schema';");
+  const cacheDeadline=Date.now()+12000;
+  let ready;
+  do{
+   ready=await service.rpc("amimaper_webhook_object_exists",{p_name:file});
+   if(!ready.error)break;
+   const code=String(ready.error.code||"");
+   if(code!=="PGRST202")break;
+   await new Promise(r=>setTimeout(r,250));
+  }while(Date.now()<cacheDeadline);
+  console.log("Existence REST service control: "+(ready.error?String(ready.error.code||"unknown"):"ok"));
+  assert.equal(ready.error,null);assert.equal(ready.data,false);
+  for(const [role,client] of [["admin",admin],["worker",worker]]){
+   const denied=await client.rpc("amimaper_webhook_object_exists",{p_name:file});
+   console.log("Existence REST "+role+" denial: "+String(denied.error?.code||"none"));
+   assert.equal(denied.error?.code,"42501");
+  }
+  console.log("PASS existence RPC schema readiness and SQL/REST authorization");
+  // Inject only the response for a single fixture download; all other calls
+  // still use the real local REST/Storage services.
+  let downloadFault=0;
+  const fetchImpl=(url,options)=>{
+   if(downloadFault&&url===api+"/storage/v1/object/authenticated/excels/"+encodeURIComponent(file))
+    return Promise.resolve(new Response(JSON.stringify({code:downloadFault===404?"NoSuchKey":"InternalError"}),{status:downloadFault,headers:{"content-type":"application/json"}}));
+   return fetch(url,options);
+  };
+  const adapterServer=http.createServer({requestTimeout:20000,headersTimeout:10000},require("./storage-webhook-server-candidate.cjs").createLocalWebhook({api,key:serviceKey,secret,fetchImpl}));
   await new Promise((resolve,reject)=>{adapterServer.once("error",reject);adapterServer.listen(0,host,resolve);});
   try{
    const endpoint="http://"+host+":"+adapterServer.address().port+"/storage-webhook";
@@ -406,12 +436,29 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    const denied=await post("invalid",insert);assert.equal(denied.status,401);
    const invalid=await post(secret,{schema:"public"});assert.equal(invalid.status,400);
    const stagedEvent=await post(secret,{schema:"storage",table:"objects",type:"INSERT",record:{bucket_id:"excels",name:staged}});assert.equal(stagedEvent.status,400);
+   const oversize=await post(secret,{padding:"x".repeat(17000)});assert.equal(oversize.status,413);
+   const wrongMethod=await fetch(endpoint);assert.equal(wrongMethod.status,405);
+   const wrongType=await fetch(endpoint,{method:"POST",headers:{Authorization:"Bearer "+secret,"Content-Type":"text/plain"},body:"{}"});assert.equal(wrongType.status,415);
    const adapterTick=()=>Number(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_tick("+quote(endpoint)+","+quote(secret)+");"));
    expect(await bucket.upload(file,first,{contentType:mime,upsert:false}));
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
    assert.equal(outbox().state,"done");assert.deepEqual(inventory(),[{meter_id:"01001",lat:36,lng:127,no_coord:false}]);
    expect(await bucket.update(file,second,{contentType:mime,upsert:false}));
+   assert.equal((await service.rpc("amimaper_webhook_object_exists",{p_name:file})).data,true);
+   downloadFault=404;
+   assert.equal(adapterTick(),1);await result(outbox().request,503);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"pending");assert.deepEqual(inventory(),[]);
+   assert((await download(file)).equals(second),"Fault test must preserve source object");
+   // An upstream 503 is also not a deletion. Bypass backoff time only in CI.
+   sql("UPDATE amimaper_private.storage_webhook_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE data_file='webhook-fixture.xlsx';");
+   downloadFault=503;
+   assert.equal(adapterTick(),1);await result(outbox().request,503);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"pending");assert.equal(outbox().attempts,2);
+   sql("UPDATE amimaper_private.storage_webhook_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE data_file='webhook-fixture.xlsx';");
+   downloadFault=0;
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"done");assert.equal(outbox().attempts,3);
+   console.log("PASS injected Storage 404/503 with real existence RPC, pending retry and third-attempt recovery");
    assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
    expect(await bucket.remove([file]));
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
