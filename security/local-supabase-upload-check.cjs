@@ -44,7 +44,7 @@ async function main(){
  assert.equal(sql("SELECT to_regclass('public.users') IS NULL AND to_regclass('amimaper_private.upload_stages') IS NULL;"),"t");
  sql(readFileSync(join(dir,"local-supabase-upload-fixture.sql"),"utf8"));
  // Apply unchanged review candidates, only here on a freshly booted local stack.
- const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch"];
+ const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
  for(const name of candidates){
   phase="candidate "+name;
   const source=readFileSync(join(dir,name+"-candidate.sql"),"utf8").trimEnd();

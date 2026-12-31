@@ -11,6 +11,7 @@ async function checkLocalRealtime({api,anon,service,admin,worker,sql,password,fi
  assert.equal(file,"integration.xlsx");
  assert.equal(sql("SELECT count(*) FROM pg_publication_tables WHERE pubname='supabase_realtime' AND schemaname='public' AND tablename='meters';"),"1");
  assert.equal(sql("SELECT has_table_privilege('authenticated','public.meters','SELECT') AND NOT has_table_privilege('anon','public.meters','SELECT');"),"t");
+ assert.equal(sql("SELECT pubinsert AND pubupdate AND NOT pubdelete AND NOT pubtruncate FROM pg_publication WHERE pubname='supabase_realtime';"),"t");
  const clients=[],watches=[];
  const makeClient=()=>{const c=createClient(api,anon,options);clients.push(c);return c;};
  const peer=makeClient(),outsider=makeClient();
@@ -29,11 +30,11 @@ async function checkLocalRealtime({api,anon,service,admin,worker,sql,password,fi
   assert(session?.access_token);
   await client.realtime.setAuth(session.access_token);
  }
- function watch(client,filter,label){
+ function watch(client,filter,label,deleteProbe=false){
   const events=[],system=[],channel=client.channel("fixture-"+label+"-"+randomUUID());
   channel.on("system",{},payload=>{system.push({status:String(payload?.status||"").slice(0,30),extension:String(payload?.extension||"").slice(0,30)});});
   const config={schema:"public",table:"meters",...(filter?{filter}:{})};
-  for(const event of ["INSERT","UPDATE"])channel.on("postgres_changes",{event,...config},payload=>{
+  for(const event of deleteProbe?["INSERT","UPDATE","DELETE"]:["INSERT","UPDATE"])channel.on("postgres_changes",{event,...config},payload=>{
    events.push({event:payload.eventType,file:payload.new?.data_file,id:payload.new?.meter_id,status:payload.new?.status});
   });
   const ready=new Promise((resolve,reject)=>{
@@ -114,6 +115,23 @@ async function checkLocalRealtime({api,anon,service,admin,worker,sql,password,fi
   await save(worker,"00005","가상 4","불가");
   await Promise.all([seen(own,file,"00005","불가","UPDATE"),seen(same,file,"00005","불가","UPDATE")]);
   console.log("PASS real Realtime open-channel assignment removal and explicit reassignment");
+  // Subscribe to DELETE deliberately, including a trusted service subscriber.
+  // Verify a synthetic deletion commits but no DELETE payload is published,
+  // followed by a positive INSERT on both of the same subscriptions.
+  const deleteService=watch(serviceWatchClient,null,"delete-probe-service",true);
+  const deleteOutsider=watch(outsider,null,"delete-probe-outsider",true);
+  await Promise.all([deleteService.ready,deleteOutsider.ready]);
+  await control("RT-DELETE-PROBE");
+  await Promise.all([seen(deleteService,"old.xlsx","RT-DELETE-PROBE","완료","INSERT"),seen(deleteOutsider,"old.xlsx","RT-DELETE-PROBE","완료","INSERT")]);
+  clear(deleteService,deleteOutsider);
+  sql("DELETE FROM public.meters WHERE data_file='old.xlsx' AND meter_id='RT-DELETE-PROBE';");
+  assert.equal(sql("SELECT count(*) FROM public.meters WHERE data_file='old.xlsx' AND meter_id='RT-DELETE-PROBE';"),"0");
+  await control("RT-DELETE-BARRIER");
+  await Promise.all([seen(deleteService,"old.xlsx","RT-DELETE-BARRIER","완료","INSERT"),seen(deleteOutsider,"old.xlsx","RT-DELETE-BARRIER","완료","INSERT")]);
+  await sleep(1000);
+  assert(!deleteService.events.some(e=>e.event==="DELETE"),"DELETE published to trusted service");
+  assert(!deleteOutsider.events.some(e=>e.event==="DELETE"),"DELETE published to client");
+  console.log("PASS publication suppresses DELETE with real deletion and positive INSERT controls");
   // A separate socket retains the old access token after actual global sign-out.
   // This proves server-side session denial rather than just client cleanup.
   const oldSession=expect(await worker.auth.getSession()).session;
