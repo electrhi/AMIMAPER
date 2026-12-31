@@ -48,7 +48,7 @@ async function main(){
  phase="existing status hotfix migration";
  sql(readFileSync(join(dir,"status-index-migration.sql"),"utf8"));
  // Apply unchanged review candidates, only here on a freshly booted local stack.
- const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","auth-provision","auth-admin-bootstrap","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
+ const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","auth-provision","auth-admin-bootstrap","auth-admin-enrollment","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
  for(const name of candidates){
   phase="candidate "+name;
   const source=readFileSync(join(dir,name+"-candidate.sql"),"utf8").trimEnd();
@@ -101,6 +101,8 @@ async function main(){
  console.log("PASS real TOTP enrollment, verification, aal1 and worker authorization denial");
  phase="actual trusted account provisioning";
  await require("./local-supabase-auth-provision-check.cjs").checkProvision({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,worker,sql,expect,options});
+ phase="actual additional administrator enrollment";
+ await require("./local-supabase-additional-admin-check.cjs").checkAdditionalAdmin({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,worker,sql,expect,options,totp});
  phase="actual scoped Storage staging";
  const {stageAdminWorkbook,readAdminUploadProgress}=await import("../src/admin-upload-preview.js");
  assert((await admin.storage.from("excels").upload("forbidden.xlsx",bytes,{upsert:false,contentType:mime})).error);
