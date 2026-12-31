@@ -230,6 +230,45 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   expect(await bucket.remove([staged]));
   assert.equal(snapshotExisting(),baseline,"HTTP delivery/recovery changed existing records");
   console.log("PASS real pg_net automatic HTTP delivery, unauthorized rejection, HTTP 503 invalidation, explicit replay recovery, late event and existing data preservation");
+  // Apply the reusable outbox candidate itself, not a copy of its SQL.
+  // Keep the earlier fixture checks intact; disable its sender to avoid dual delivery.
+  sql("DROP TRIGGER fixture_send_http ON amimaper_private.fixture_storage_events;");
+  const candidate=require("node:fs").readFileSync(require("node:path").join(__dirname,"storage-webhook-outbox-candidate.sql"),"utf8").trimEnd();
+  assert(candidate.endsWith("ROLLBACK;"));
+  sql("SET amimaper.reviewed_cutover='approved-isolated-test';\n"+candidate.slice(0,-9)+"COMMIT;");
+  for(const role of ["anon","authenticated","service_role"]){
+   assert.equal(sql("SELECT has_function_privilege('"+role+"','amimaper_private.storage_webhook_tick(text,text)','EXECUTE') OR has_table_privilege('"+role+"','amimaper_private.storage_webhook_outbox','SELECT');"),"f");
+  }
+  const outbox=()=>JSON.parse(sql("SELECT jsonb_build_object('revision',revision,'attempts',attempts,'state',state,'request',request_id::text) FROM amimaper_private.storage_webhook_outbox WHERE data_file='webhook-fixture.xlsx';"));
+  const outboxTick=()=>Number(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_tick("+quote(url)+","+quote(secret)+");"));
+  const prevRequests=requests;
+  expect(await bucket.upload(staged,first,{contentType:mime,upsert:false}));
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.storage_webhook_outbox;"),"0");
+  expect(await bucket.upload(file,first,{contentType:mime,upsert:false}));
+  const rev=outbox().revision;
+  expect(await bucket.update(file,second,{contentType:mime,upsert:false}));
+  assert(outbox().revision>rev);assert.equal(outbox().attempts,0);
+  assert.equal(requests,prevRequests);assert.deepEqual(inventory(),[]);
+  fail=true;
+  assert.equal(outboxTick(),1);let queued=outbox();assert.equal(queued.attempts,1);
+  await result(queued.request,503);assert.equal(outboxTick(),0);
+  assert.equal(outbox().state,"pending");assert.equal(outboxTick(),0,"Backoff must block immediate retry");
+  assert.deepEqual(inventory(),[]);
+  sql("UPDATE amimaper_private.storage_webhook_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE data_file='webhook-fixture.xlsx';");
+  fail=false;
+  assert.equal(outboxTick(),1);queued=outbox();assert.equal(queued.attempts,2);
+  await result(queued.request,204);assert.equal(outboxTick(),0);assert.equal(outbox().state,"done");
+  assert.equal(outboxTick(),0);
+  assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+  expect(await bucket.remove([file]));
+  assert.equal(outbox().state,"pending");assert.equal(outbox().attempts,0);
+  assert.equal(outboxTick(),1);await result(outbox().request,204);assert.equal(outboxTick(),0);
+  assert.equal(outbox().state,"done");assert.deepEqual(inventory(),[]);
+  expect(await bucket.remove([staged]));
+  assert.equal(snapshotExisting(),baseline,"Durable outbox changed existing records");
+  sql("DROP TRIGGER amimaper_storage_webhook_enqueue ON storage.objects;");
+  console.log("PASS reusable Storage outbox capture, coalescing, private ACL, backoff, pg_net recovery, deletion and preservation");
+
  }finally{
   try{sql("DROP TRIGGER IF EXISTS fixture_send_http ON amimaper_private.fixture_storage_events; DROP FUNCTION IF EXISTS amimaper_private.fixture_send_http();");}
   finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
