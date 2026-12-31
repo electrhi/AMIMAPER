@@ -1,0 +1,69 @@
+// Real local Auth/REST provisioning, synthetic identities only.
+const assert=require("node:assert/strict");
+const {randomUUID,randomBytes}=require("node:crypto");
+const {createClient}=require("@supabase/supabase-js");
+const {provisionLocalWorker}=require("./auth-provision-local-candidate.cjs");
+async function checkProvision({api,anonKey,service,admin,worker,sql,expect,options}){
+ const {legacyIdPreviewEmail,signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
+ const ids=["fixture-provision-ok","fixture-provision-fail","fixture-provision-collision","fixture-provision-rename","fixture-provision-unknown"];
+ const q=v=>"'"+String(v).replace(/'/g,"''")+"'";
+ const names=ids.map(q).join(",");
+ const baseline=sql("SELECT count(*) FROM amimaper_private.auth_links;");
+ const client=createClient(api,anonKey,options),anon=createClient(api,anonKey,options);
+ const provision=(target,operationId=randomUUID(),svc=service,caller=admin)=>provisionLocalWorker({api,caller,service:svc},{target,operationId});
+ const state=op=>sql("SELECT state FROM amimaper_private.auth_provision_jobs WHERE operation_id="+q(op)+";");
+ const create=async(target,op,password)=>expect(await service.auth.admin.createUser({email:await legacyIdPreviewEmail(target),password,email_confirm:true,app_metadata:{amimaper_provision_operation:op}})).user;
+ const verifyDenied=async target=>assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
+ try{
+  for(const id of ids)sql("INSERT INTO public.users(id,data_file,worker_type,can_view_others,info,password) VALUES("+q(id)+",'old.xlsx',"+q(id.endsWith("unknown")?"unsupported":"모뎀작업자")+",false,'OFF','legacy-fixture-only');");
+  const denied={p_target:ids[0],p_operation:randomUUID()};
+  assert((await anon.rpc("amimaper_reserve_auth_provision",denied)).error);
+  assert.equal((await worker.rpc("amimaper_reserve_auth_provision",denied)).error?.code,"42501");
+  assert.equal((await admin.rpc("amimaper_reserve_auth_provision",{p_target:"fixture-admin",p_operation:randomUUID()})).error?.code,"42501");
+  assert.equal((await admin.rpc("amimaper_reserve_auth_provision",{p_target:ids[4],p_operation:randomUUID()})).error?.code,"42501");
+  assert.equal((await admin.rpc("amimaper_finish_auth_provision",{p_operation:randomUUID(),p_auth_user:randomUUID()})).error?.code,"42501");
+  const ok=await provision(ids[0]);
+  assert.equal(state(ok.operationId),"linked");
+  expect(await signInWithLegacyIdPreview(client,ids[0],ok.password));
+  assert.equal(expect(await client.rpc("amimaper_auth_profile"))[0].id,ids[0]);
+  expect(await client.storage.from("excels").download("old.xlsx"));
+  await assert.rejects(provision(ids[0]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
+  assert((await signInWithLegacyIdPreview(client,ids[0],"legacy-fixture-only")).error);
+  await client.auth.signOut({scope:"local"});
+  const failed=randomUUID();let created;
+  const failService={auth:{admin:{createUser:async args=>{const r=await service.auth.admin.createUser(args);created=r.data?.user;return r;}}},rpc:async()=>({error:{code:"fixture-failure"}})};
+  await assert.rejects(provision(ids[1],failed,failService),/PROVISION_PENDING_REVIEW/);
+  assert(created?.id);assert.equal(state(failed),"pending");
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE legacy_user_id="+q(ids[1])+";"),"0");
+  await assert.rejects(provision(ids[1]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
+  // A pre-existing email must not be adopted by a new operation.
+  const collisionPassword=randomBytes(24).toString("hex"),collisionOp=randomUUID();
+  const existing=await create(ids[2],randomUUID(),collisionPassword);
+  await assert.rejects(provision(ids[2],collisionOp),/PROVISION_PENDING_REVIEW/);
+  assert.equal(state(collisionOp),"pending");
+  assert.equal((await service.rpc("amimaper_finish_auth_provision",{p_operation:collisionOp,p_auth_user:existing.id})).error?.code,"42501");
+  expect(await signInWithLegacyIdPreview(client,ids[2],collisionPassword));await verifyDenied(ids[2]);
+  assert((await client.storage.from("excels").download("old.xlsx")).error);
+  await client.auth.signOut({scope:"local"});
+  // An in-flight reservation must not attach to a recycled legacy identity.
+  const renameOp=randomUUID(),renamePassword=randomBytes(24).toString("hex");
+  expect(await admin.rpc("amimaper_reserve_auth_provision",{p_target:ids[3],p_operation:renameOp}));
+  const old=await create(ids[3],renameOp,renamePassword);
+  sql("DELETE FROM public.users WHERE id="+q(ids[3])+"; INSERT INTO public.users(id,data_file,worker_type,can_view_others,info,password) VALUES("+q(ids[3])+",'old.xlsx','모뎀작업자',false,'OFF','replacement');");
+  assert.equal(state(renameOp),"invalidated");
+  assert((await service.rpc("amimaper_finish_auth_provision",{p_operation:renameOp,p_auth_user:old.id})).error);
+  expect(await signInWithLegacyIdPreview(client,ids[3],renamePassword));await verifyDenied(ids[3]);
+  assert((await client.storage.from("excels").download("old.xlsx")).error);
+  console.log("PASS real MFA worker provisioning, duplicate and existing alias denial, uncertain creation pending review and recycled identity denial");
+ }finally{
+  await client.auth.signOut({scope:"local"});
+  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+");");
+  for(const id of ids){
+   const alias=await legacyIdPreviewEmail(id);
+   const authId=sql("SELECT id FROM auth.users WHERE email="+q(alias)+";");
+   if(authId)expect(await service.auth.admin.deleteUser(authId));
+  }
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),baseline);
+ }
+}
+module.exports={checkProvision};
