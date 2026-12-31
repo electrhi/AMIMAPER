@@ -71,23 +71,30 @@ async function main(){
  expect(await service.storage.from("excels").upload("old.xlsx",old,{upsert:false,contentType:mime}));
  expect(await service.storage.from("excels").upload("geoCache_old.xlsx.json",Buffer.from("{}"),{upsert:false,contentType:"application/json"}));
  sql("INSERT INTO public.excel_files(id,file_name,status) VALUES(gen_random_uuid(),'old.xlsx','ready'); INSERT INTO public.meters VALUES('old.xlsx','99999','가상 기존','완료','fixture-worker',36,127,now()); INSERT INTO public.custom_markers VALUES(gen_random_uuid(),'old.xlsx',36,127,'가상 기존','fixture-worker',now());");
+ console.log("PASS real local stack, candidate SQL, Auth login and private Storage seed");
  phase="actual MFA and staging";
  const op=randomUUID(),name="integration.xlsx",prefix="incoming/secure/"+op,path=prefix+".xlsx";
  const rows=[["계기번호","주소","모뎀MAC"],...Array.from({length:371},(_,i)=>[String(i+1).padStart(5,"0"),"가상 "+i,"001122334455"])];
  const bytes=workbook(rows),payload={p_operation:op,p_file:name,p_bytes:bytes.length};
- assert((await admin.rpc("amimaper_reserve_upload_stage",payload)).error,"aal1 unexpectedly allowed");
- assert((await worker.rpc("amimaper_reserve_upload_stage",payload)).error,"worker unexpectedly allowed");
+ assert.equal(expect(await admin.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal1");
+ assert.equal(expect(await admin.rpc("amimaper_auth_profile"))[0].id,"fixture-admin");
+ assert.equal(expect(await worker.rpc("amimaper_auth_profile"))[0].id,"fixture-worker");
+ assert.equal((await admin.rpc("amimaper_reserve_upload_stage",payload)).error?.code,"42501","aal1 denial must be authorization, not a missing RPC");
+ assert.equal((await worker.rpc("amimaper_reserve_upload_stage",payload)).error?.code,"42501","worker denial must be authorization");
  const enrolled=expect(await admin.auth.mfa.enroll({factorType:"totp",friendlyName:"isolated-test"}));
  // Avoid a TOTP boundary during enrollment verification.
  if(Date.now()%30000>27000)await new Promise(r=>setTimeout(r,31000-Date.now()%30000));
  expect(await admin.auth.mfa.challengeAndVerify({factorId:enrolled.id,code:totp(enrolled.totp.secret)}));
  assert.equal(expect(await admin.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
+ console.log("PASS real TOTP enrollment, verification, aal1 and worker authorization denial");
+ phase="actual scoped Storage staging";
  const {stageAdminWorkbook,readAdminUploadProgress}=await import("../src/admin-upload-preview.js");
  assert((await admin.storage.from("excels").upload("forbidden.xlsx",bytes,{upsert:false,contentType:mime})).error);
  const staged=await stageAdminWorkbook(admin,null,new File([bytes],name,{type:mime}),op);
  assert.equal(staged.path,path);
  assert((await worker.storage.from("excels").download(path)).error);
- assert((await admin.rpc("amimaper_upload_next_step",{p_operation:op})).error);
+ assert.equal((await admin.rpc("amimaper_upload_next_step",{p_operation:op})).error?.code,"42501");
+ console.log("PASS real scoped Storage staging and browser service-RPC denial");
  const snapshot=()=>sql("SELECT jsonb_build_object('users',(SELECT jsonb_agg(to_jsonb(u) ORDER BY id) FROM public.users u),'meters',(SELECT jsonb_agg(to_jsonb(m) ORDER BY data_file,meter_id,address) FROM public.meters m),'markers',(SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM public.custom_markers c),'old_metadata',(SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM public.excel_files e WHERE file_name='old.xlsx'),'old_objects',(SELECT jsonb_agg(to_jsonb(o) ORDER BY name) FROM storage.objects o WHERE bucket_id='excels' AND name IN ('old.xlsx','geoCache_old.xlsx.json')));");
  // Storage reads can touch last_accessed_at; compare stable old object bytes separately.
  const baseline=JSON.parse(snapshot());delete baseline.old_objects;
@@ -107,9 +114,10 @@ async function main(){
   const step=await run();assert.equal(step.processed,Math.min((i+1)*35,371));assert.equal(step.total,371);
   const progress=await readAdminUploadProgress(admin,null,op);assert.equal(progress.processed,step.processed);
  }
- assert.equal(count,371);assert.equal((await run()).status,"prepared");
+ assert.equal(count,371);console.log("PASS real REST 371-address durable batches and progress");
+ phase="actual private pair finalization";assert.equal((await run()).status,"prepared");
  assert((await worker.storage.from("excels").download(prefix+"/prepared.xlsx")).error);
- assert.deepEqual(await run(),{operationId:op,status:"registered",fileName:name});assert(hidden);
+ phase="actual root pair registration";assert.deepEqual(await run(),{operationId:op,status:"registered",fileName:name});assert(hidden);
  assert.equal((await run()).status,"registered");assert.equal(count,371);
  phase="existing data and actual file parity";
  const after=JSON.parse(snapshot());delete after.old_objects;assert.deepEqual(after,baseline);

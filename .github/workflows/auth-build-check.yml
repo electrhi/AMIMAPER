@@ -193,6 +193,7 @@ jobs:
           supabase status --help >/dev/null
           supabase stop --help >/dev/null
           supabase init
+          python3 "$GITHUB_WORKSPACE/security/local-supabase-mfa-config.py" supabase/config.toml
           supabase start > "$RUNNER_TEMP/amimaper-local-start.log" 2>&1 || { echo "Local stack startup failed"; exit 1; }
           umask 077
           supabase status -o json > "$RUNNER_TEMP/amimaper-local-status.json"
