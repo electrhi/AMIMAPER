@@ -36,7 +36,7 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:randomUUID()})).error?.code,"42501");
   assert.equal(expect(await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})),true);
   assert.equal(jobState(),"linked");
-  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword:password});
+  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword:password,totp,factor});
   const p=expect(await client.rpc("amimaper_auth_profile"));
   assert.equal(p.length,1);assert.equal(p[0].id,target);assert.equal(p[0].worker_type,"관리자");
   assert((await client.from("users").select("password")).error);

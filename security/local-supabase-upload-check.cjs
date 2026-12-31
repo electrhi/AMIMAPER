@@ -48,7 +48,7 @@ async function main(){
  phase="existing status hotfix migration";
  sql(readFileSync(join(dir,"status-index-migration.sql"),"utf8"));
  // Apply unchanged review candidates, only here on a freshly booted local stack.
- const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","auth-provision","auth-admin-bootstrap","auth-admin-enrollment","auth-first-login","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
+ const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","auth-provision","auth-admin-bootstrap","auth-admin-enrollment","auth-first-login","auth-admin-mfa","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
  for(const name of candidates){
   phase="candidate "+name;
   const source=readFileSync(join(dir,name+"-candidate.sql"),"utf8").trimEnd();
@@ -56,7 +56,7 @@ async function main(){
   sql("SET amimaper.reviewed_cutover='approved-isolated-test';\n"+source.slice(0,-9)+"COMMIT;");
  }
  phase="narrow local grants";
- sql("GRANT EXECUTE ON FUNCTION public.amimaper_admin_assign_file(text,text,text),public.amimaper_save_status(text,jsonb,text,boolean),public.amimaper_reserve_upload_stage(uuid,text,bigint),public.amimaper_confirm_upload_stage(uuid),public.amimaper_upload_batch_progress(uuid) TO authenticated;");
+ sql("GRANT EXECUTE ON FUNCTION public.amimaper_admin_locations(),public.amimaper_admin_assign_file(text,text,text),public.amimaper_save_status(text,jsonb,text,boolean),public.amimaper_reserve_upload_stage(uuid,text,bigint),public.amimaper_confirm_upload_stage(uuid),public.amimaper_upload_batch_progress(uuid) TO authenticated;");
  // Explicit allowlist mirrors the actual runner's trusted RPC set, no blanket grants.
  const names=["amimaper_begin_upload_dispatch","amimaper_finish_upload_dispatch","amimaper_upload_next_step","amimaper_claim_upload_validation","amimaper_finish_upload_validation","amimaper_claim_upload_preparation","amimaper_init_upload_batches","amimaper_claim_upload_batch","amimaper_finish_upload_batch","amimaper_claim_upload_finalization","amimaper_read_upload_batch_results","amimaper_finish_upload_finalization","amimaper_claim_upload_registration","amimaper_upload_registration_generation","amimaper_finish_upload_registration","amimaper_fail_upload_registration"];
  const signatures=sql("SELECT oid::regprocedure::text FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname IN ("+names.map(sqlLiteral).join(",")+") ORDER BY proname;").split("\n");
@@ -79,9 +79,6 @@ async function main(){
  expect(await service.storage.from("excels").upload("geoCache_old.xlsx.json",Buffer.from("{}"),{upsert:false,contentType:"application/json"}));
  sql("INSERT INTO public.excel_files(id,file_name,status) VALUES(gen_random_uuid(),'old.xlsx','ready'); INSERT INTO public.meters VALUES('old.xlsx','99999','가상 기존','완료','fixture-worker',36,127,now()); INSERT INTO public.custom_markers VALUES(gen_random_uuid(),'old.xlsx',36,127,'가상 기존','fixture-worker',now());");
  console.log("PASS real local stack, candidate SQL, Auth login and private Storage seed");
- phase="actual public-to-private Storage transition";
- const anonymous=createClient(api.origin,cfg.ANON_KEY,options);
- await require("./local-supabase-storage-privacy-check.cjs").checkPrivacyTransition({api:api.origin,service,anon:anonymous,admin,worker,sql,expect,old,mime});
  phase="actual existing-ID Auth compatibility";
  await require("./local-supabase-auth-id-check.cjs").checkAuthId({api:api.origin,anonKey:cfg.ANON_KEY,service,sql,expect,options});
  phase="actual MFA and staging";
@@ -89,7 +86,7 @@ async function main(){
  const rows=[["계기번호","주소","모뎀MAC"],...Array.from({length:371},(_,i)=>[String(i+1).padStart(5,"0"),"가상 "+i,"001122334455"])];
  const bytes=workbook(rows),payload={p_operation:op,p_file:name,p_bytes:bytes.length};
  assert.equal(expect(await admin.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal1");
- assert.equal(expect(await admin.rpc("amimaper_auth_profile"))[0].id,"fixture-admin");
+ const afterMfa=await require("./local-supabase-admin-mfa-check.cjs").checkAdminMfaRead({api:api.origin,anonKey:cfg.ANON_KEY,admin,worker,service,sql,expect,options,old,stagePayload:payload});
  assert.equal(expect(await worker.rpc("amimaper_auth_profile"))[0].id,"fixture-worker");
  assert.equal((await admin.rpc("amimaper_reserve_upload_stage",payload)).error?.code,"42501","aal1 denial must be authorization, not a missing RPC");
  assert.equal((await worker.rpc("amimaper_reserve_upload_stage",payload)).error?.code,"42501","worker denial must be authorization");
@@ -99,6 +96,10 @@ async function main(){
  expect(await admin.auth.mfa.challengeAndVerify({factorId:enrolled.id,code:totp(enrolled.totp.secret)}));
  assert.equal(expect(await admin.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
  console.log("PASS real TOTP enrollment, verification, aal1 and worker authorization denial");
+ await afterMfa();
+ phase="actual public-to-private Storage transition";
+ const anonymous=createClient(api.origin,cfg.ANON_KEY,options);
+ await require("./local-supabase-storage-privacy-check.cjs").checkPrivacyTransition({api:api.origin,service,anon:anonymous,admin,worker,sql,expect,old,mime});
  phase="actual trusted account provisioning";
  await require("./local-supabase-auth-provision-check.cjs").checkProvision({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,worker,sql,expect,options});
  phase="actual additional administrator enrollment";
