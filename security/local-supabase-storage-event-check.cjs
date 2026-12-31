@@ -266,17 +266,26 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   assert.equal(outbox().state,"done");assert.deepEqual(inventory(),[]);
   expect(await bucket.remove([staged]));
   assert.equal(snapshotExisting(),baseline,"Durable outbox changed existing records");
+  console.log("PASS reusable outbox regression before scheduler setup");
   // Exercise the actual scheduler and Vault on the disposable DB; no hosted job.
   sql("CREATE EXTENSION IF NOT EXISTS pg_cron; CREATE SCHEMA IF NOT EXISTS vault; CREATE EXTENSION IF NOT EXISTS supabase_vault WITH SCHEMA vault;");
+  console.log("PASS local scheduler extension prerequisites");
   // Narrow plaintext access ONLY on this disposable stack. The candidate itself
   // refuses unsafe grants rather than altering any existing production consumer.
   sql("REVOKE SELECT ON vault.decrypted_secrets,net.http_request_queue FROM PUBLIC,anon,authenticated,service_role,authenticator;");
+  // Table-level REVOKE does not remove explicit column grants. Remove both on
+  // these two fixture relations only; keep the candidate fail-closed ACL gate.
+  sql("DO $columns$ DECLARE r record; BEGIN FOR r IN SELECT n.nspname,c.relname,a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid IN ('vault.decrypted_secrets'::regclass,'net.http_request_queue'::regclass) AND a.attnum>0 AND NOT a.attisdropped LOOP EXECUTE format('REVOKE SELECT (%I) ON %I.%I FROM PUBLIC,anon,authenticated,service_role,authenticator',r.attname,r.nspname,r.relname); END LOOP; END $columns$;");
+  console.log("PASS local plaintext relation grant setup");
   const scheduler=require("node:fs").readFileSync(require("node:path").join(__dirname,"storage-webhook-scheduler-candidate.sql"),"utf8").trimEnd();
   assert(scheduler.endsWith("ROLLBACK;"));
   sql("SET amimaper.reviewed_cutover='approved-isolated-test';\n"+scheduler.slice(0,-9)+"COMMIT;");
+  console.log("PASS scheduler candidate SQL installation");
   for(const role of ["anon","authenticated","service_role","authenticator"]){
-   assert.equal(sql("SELECT has_function_privilege('"+role+"','amimaper_private.storage_webhook_scheduler_tick()','EXECUTE') OR has_function_privilege('"+role+"','amimaper_private.storage_webhook_schedule(text)','EXECUTE') OR has_any_column_privilege('"+role+"','vault.decrypted_secrets','SELECT') OR has_any_column_privilege('"+role+"','net.http_request_queue','SELECT');"),"f");
+   const acl=JSON.parse(sql("SELECT jsonb_build_object('tick',has_function_privilege('"+role+"','amimaper_private.storage_webhook_scheduler_tick()','EXECUTE'),'schedule',has_function_privilege('"+role+"','amimaper_private.storage_webhook_schedule(text)','EXECUTE'),'vault',has_any_column_privilege('"+role+"','vault.decrypted_secrets','SELECT'),'queue',has_any_column_privilege('"+role+"','net.http_request_queue','SELECT'));"));
+   assert.deepEqual(acl,{tick:false,schedule:false,vault:false,queue:false},"Unexpected scheduler ACL: "+role);
   }
+  console.log("PASS scheduler API and plaintext ACL checks");
   const idleRequests=requests;
   assert.equal(sql("SELECT amimaper_private.storage_webhook_scheduler_tick();"),"0");
   assert.equal(requests,idleRequests);
@@ -286,13 +295,19 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   sql("DO $test$ BEGIN BEGIN PERFORM amimaper_private.storage_webhook_scheduler_tick(); RAISE EXCEPTION 'missing Vault configuration accepted'; EXCEPTION WHEN raise_exception THEN IF SQLERRM<>'Webhook configuration missing or ambiguous' THEN RAISE; END IF; END; END $test$;");
   assert.equal(outbox().attempts,0);
   sql("SELECT vault.create_secret("+quote(url)+",'amimaper_storage_webhook_url'); SELECT vault.create_secret("+quote(secret)+",'amimaper_storage_webhook_token');");
+  console.log("PASS idle scheduler, missing Vault configuration and fixture secret setup");
   const job=sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_schedule('5 seconds');");
-  assert(job&&Array.from(job).every(c=>c>="0"&&c<="9"));
+  assert(job&&Array.from(job).every(c=>c>="0"&&c<="9"),"Expected numeric cron job ID");
+  console.log("PASS cron job registration");
   try{
    const command=sql("SELECT command FROM cron.job WHERE jobid="+job+";");
    assert(command.includes("storage_webhook_scheduler_tick()")&&!command.includes(secret)&&!command.includes(url),"Cron must not store credentials");
    const deadline=Date.now()+40000;
    while(outbox().state!=="done"&&Date.now()<deadline)await new Promise(r=>setTimeout(r,300));
+   if(outbox().state!=="done"){
+    const safe=sql("SELECT coalesce(jsonb_agg(jsonb_build_object('status',status,'started',start_time IS NOT NULL,'finished',end_time IS NOT NULL) ORDER BY runid),'[]'::jsonb) FROM cron.job_run_details WHERE jobid="+job+";");
+    console.log("Cron diagnostic (no command or credentials): "+safe);
+   }
    assert.equal(outbox().state,"done","Actual pg_cron job must complete queued HTTP delivery");
    assert.equal(outbox().attempts,1);
    assert.deepEqual(inventory(),[{meter_id:"01003",lat:36.3,lng:127.3,no_coord:false}]);
@@ -314,6 +329,11 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   sql("DROP TRIGGER amimaper_storage_webhook_enqueue ON storage.objects;");
   console.log("PASS reusable Storage outbox capture, coalescing, private ACL, backoff, pg_net recovery, deletion and preservation");
 
+ }catch(e){
+  // Report the assertion source location only; never print SQL, secrets or payloads.
+  const location=String(e.stack||"").split("\n").find(line=>line.includes("local-supabase-storage-event-check.cjs:"));
+  if(location)console.error("Storage fixture failure location: "+location.trim());
+  throw e;
  }finally{
   try{sql("DROP TRIGGER IF EXISTS fixture_send_http ON amimaper_private.fixture_storage_events; DROP FUNCTION IF EXISTS amimaper_private.fixture_send_http();");}
   finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
