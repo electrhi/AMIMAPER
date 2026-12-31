@@ -96,5 +96,80 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
  assert.deepEqual(inventory(),[]);
  assert.equal(snapshotExisting(),baseline,"Existing records or other dataset generations changed");
  console.log("PASS real Storage cache event, concurrent snapshot change, late event, deletion and preservation of existing datasets");
+ // Separate real HTTP delivery phase, retaining all direct-relay assertions above.
+ // Local runner only: the database client address must be a private interface
+ // on this runner (the Docker bridge gateway), never an arbitrary remote host.
+ const http=require("node:http"),os=require("node:os");
+ const host=sql("SELECT host(inet_client_addr());");
+ assert(/^(10\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|192\\.168\\.)/.test(host)&&Object.values(os.networkInterfaces()).flat().some(i=>i.address===host),"Expected local Docker bridge");
+ let fail=false,requests=0;
+ const server=http.createServer(async(req,res)=>{
+  try{
+   if(req.method!=="POST"||req.url!=="/fixture-storage"){res.writeHead(404).end();return;}
+   const chunks=[];let size=0;
+   for await(const chunk of req){size+=chunk.length;if(size>16384){res.writeHead(413).end();return;}chunks.push(chunk);}
+   const payload=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+   if(req.headers.authorization!=="Bearer "+secret){res.writeHead(401).end();return;}
+   requests++;
+   if(fail){res.writeHead(503).end();return;}
+   await handle(secret,payload);
+   res.writeHead(204).end();
+  }catch{res.writeHead(500).end();}
+ });
+ await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,host,resolve);});
+ try{
+  const url="http://"+host+":"+server.address().port+"/fixture-storage";
+  const quote=v=>"'"+String(v).replace(/'/g,"''")+"'";
+  const headers=quote(JSON.stringify({"Content-Type":"application/json",Authorization:"Bearer "+secret}))+"::jsonb";
+  sql("CREATE EXTENSION IF NOT EXISTS pg_net; CREATE TABLE amimaper_private.fixture_http_attempts(event_id bigint NOT NULL,request_id bigint NOT NULL); ALTER TABLE amimaper_private.fixture_http_attempts ENABLE ROW LEVEL SECURITY; REVOKE ALL ON amimaper_private.fixture_http_attempts FROM PUBLIC,anon,authenticated,service_role;");
+  // Relay after capture, in the same Storage transaction. The pg_net worker
+  // dispatches only after commit. Staged paths do not enter the HTTP queue.
+  sql("CREATE FUNCTION amimaper_private.fixture_send_http() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $ BEGIN IF coalesce(NEW.payload->'record'->>'name',NEW.payload->'old_record'->>'name') IN ('webhook-fixture.xlsx','geoCache_webhook-fixture.xlsx.json') THEN INSERT INTO amimaper_private.fixture_http_attempts VALUES(NEW.id,net.http_post(url:="+quote(url)+",body:=NEW.payload,headers:="+headers+",timeout_milliseconds:=15000)); END IF; RETURN NULL; END $; REVOKE ALL ON FUNCTION amimaper_private.fixture_send_http() FROM PUBLIC,anon,authenticated,service_role; CREATE TRIGGER fixture_send_http AFTER INSERT ON amimaper_private.fixture_storage_events FOR EACH ROW EXECUTE FUNCTION amimaper_private.fixture_send_http();");
+  const latest=()=>sql("SELECT coalesce(max(request_id),0) FROM amimaper_private.fixture_http_attempts;");
+  async function result(id,code){
+   assert(/^\\d+$/.test(id)&&id!=="0");
+   const deadline=Date.now()+25000;
+   while(Date.now()<deadline){
+    const row=sql("SELECT jsonb_build_object('status',status_code,'timed_out',timed_out,'error',error_msg) FROM net._http_response WHERE id="+id+";");
+    if(row){const data=JSON.parse(row);assert.equal(data.status,code);assert(!data.timed_out&&!data.error);return;}
+    await new Promise(r=>setTimeout(r,200));
+   }
+   throw Error("Fixture pg_net HTTP response deadline exceeded");
+  }
+  async function automatic(operation,code=204){
+   const old=latest();expect(await operation());const id=latest();assert.notEqual(id,old,"Storage event did not enqueue HTTP");
+   await result(id,code);return id;
+  }
+  const before=latest(),beforeRequests=requests;
+  expect(await bucket.upload(staged,first,{contentType:mime,upsert:false}));
+  assert.equal(latest(),before);assert.equal(requests,beforeRequests);
+  await automatic(()=>bucket.upload(file,first,{contentType:mime,upsert:false}));
+  assert.deepEqual(inventory(),[{meter_id:"01001",lat:36,lng:127,no_coord:false}]);
+  // Bad authorization travels through the real HTTP transport, too.
+  const unauthorized=sql("SELECT net.http_post(url:="+quote(url)+",body:="+quote(JSON.stringify(event("INSERT",file)))+"::jsonb,headers:='{\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer invalid\"}'::jsonb);");
+  const g=generation();await result(unauthorized,401);assert.equal(generation(),g);
+  fail=true;
+  const failed=await automatic(()=>bucket.update(file,second,{contentType:mime,upsert:false}),503);
+  assert.deepEqual(inventory(),[],"Failed delivery must leave old inventory invalidated");
+  // Recover by replaying the captured event after the endpoint returns.
+  // This is explicit operator-style recovery, NOT a production retry worker.
+  fail=false;
+  const replay=sql("INSERT INTO amimaper_private.fixture_http_attempts(event_id,request_id) SELECT e.id,net.http_post(url:="+quote(url)+",body:=e.payload,headers:="+headers+",timeout_milliseconds:=15000) FROM amimaper_private.fixture_storage_events e JOIN amimaper_private.fixture_http_attempts a ON a.event_id=e.id WHERE a.request_id="+failed+" RETURNING request_id;");
+  await result(replay,204);
+  assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+  await automatic(()=>bucket.upload(cacheName,Buffer.from("{}"),{contentType:"application/json",upsert:false}));
+  assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+  await automatic(()=>bucket.remove([file]));assert.deepEqual(inventory(),[]);
+  const late=sql("SELECT net.http_post(url:="+quote(url)+",body:="+quote(JSON.stringify(insert))+"::jsonb,headers:="+headers+",timeout_milliseconds:=15000);");
+  await result(late,204);assert.deepEqual(inventory(),[]);
+  await automatic(()=>bucket.remove([cacheName]));
+  expect(await bucket.remove([staged]));
+  assert.equal(snapshotExisting(),baseline,"HTTP delivery/recovery changed existing records");
+  console.log("PASS real pg_net automatic HTTP delivery, unauthorized rejection, HTTP 503 invalidation, explicit replay recovery, late event and existing data preservation");
+ }finally{
+  try{sql("DROP TRIGGER IF EXISTS fixture_send_http ON amimaper_private.fixture_storage_events; DROP FUNCTION IF EXISTS amimaper_private.fixture_send_http();");}
+  finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+ }
+
 }
 module.exports={checkLocalStorageEvents};
