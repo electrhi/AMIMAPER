@@ -146,7 +146,7 @@ async function main(){
  phase="real legacy administrative RPC contract";
  await checkLegacyRpc({api:api.origin,anon:cfg.ANON_KEY,service,admin,worker,sql,options});
  phase="real Storage events and inventory synchronization";
- await checkLocalStorageEvents({api:api.origin,service,admin,worker,sql,expect});
+ await checkLocalStorageEvents({api:api.origin,serviceKey:cfg.SERVICE_ROLE_KEY,service,admin,worker,sql,expect});
  phase="real Realtime same-file collaboration and session lifecycle";
  const oldSession=await checkLocalRealtime({api:api.origin,anon:cfg.ANON_KEY,service,admin,worker,sql,password,file:name,expect,options});
  phase="revoked actual session REST and Storage";

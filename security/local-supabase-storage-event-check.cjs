@@ -5,7 +5,7 @@ const assert=require("node:assert/strict");
 const {randomBytes}=require("node:crypto");
 const XLSX=require("xlsx");
 const {createHandler,eventFiles}=require("./storage-event-candidate.cjs");
-async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
+async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,expect}){
  assert.equal(process.env.AMIMAPER_ISOLATED_STACK_TEST,"true");
  assert.equal(api,"http://127.0.0.1:54321");
  const file="webhook-fixture.xlsx",cacheName="geoCache_"+file+".json",staged="incoming/webhook-fixture.xlsx";
@@ -392,6 +392,32 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
   sql("DELETE FROM vault.secrets WHERE name IN ('amimaper_storage_webhook_url','amimaper_storage_webhook_token');");
   console.log("PASS actual pg_cron scheduling, Vault configuration, idle suppression, API ACL and explicit unschedule");
+  // Exercise the reusable server adapter via real HTTP and real REST, not the
+  // in-process snapshot mock. Still isolated; no production listener.
+  const existence=require("node:fs").readFileSync(require("node:path").join(__dirname,"storage-webhook-existence-candidate.sql"),"utf8").trimEnd();
+  assert(existence.endsWith("ROLLBACK;"));
+  sql("SET amimaper.reviewed_cutover='approved-isolated-test';\n"+existence.slice(0,-9)+"COMMIT;");
+  for(const client of [admin,worker])assert.equal((await client.rpc("amimaper_webhook_object_exists",{p_name:file})).error?.code,"42501");
+  const adapterServer=http.createServer({requestTimeout:20000,headersTimeout:10000},require("./storage-webhook-server-candidate.cjs").createLocalWebhook({api,key:serviceKey,secret}));
+  await new Promise((resolve,reject)=>{adapterServer.once("error",reject);adapterServer.listen(0,host,resolve);});
+  try{
+   const endpoint="http://"+host+":"+adapterServer.address().port+"/storage-webhook";
+   const post=(token,event)=>fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify(event)});
+   const denied=await post("invalid",insert);assert.equal(denied.status,401);
+   const invalid=await post(secret,{schema:"public"});assert.equal(invalid.status,400);
+   const stagedEvent=await post(secret,{schema:"storage",table:"objects",type:"INSERT",record:{bucket_id:"excels",name:staged}});assert.equal(stagedEvent.status,400);
+   const adapterTick=()=>Number(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_tick("+quote(endpoint)+","+quote(secret)+");"));
+   expect(await bucket.upload(file,first,{contentType:mime,upsert:false}));
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"done");assert.deepEqual(inventory(),[{meter_id:"01001",lat:36,lng:127,no_coord:false}]);
+   expect(await bucket.update(file,second,{contentType:mime,upsert:false}));
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+   expect(await bucket.remove([file]));
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
+   console.log("PASS reusable webhook HTTP server, real service REST existence and Storage adapter, auth and deletion preservation");
+  }finally{adapterServer.closeAllConnections();await new Promise(resolve=>adapterServer.close(resolve));}
   sql("DROP TRIGGER amimaper_storage_webhook_enqueue ON storage.objects;");
   console.log("PASS reusable Storage outbox capture, coalescing, private ACL, backoff, pg_net recovery, deletion and preservation");
 
