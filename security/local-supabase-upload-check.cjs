@@ -77,6 +77,9 @@ async function main(){
  expect(await service.storage.from("excels").upload("geoCache_old.xlsx.json",Buffer.from("{}"),{upsert:false,contentType:"application/json"}));
  sql("INSERT INTO public.excel_files(id,file_name,status) VALUES(gen_random_uuid(),'old.xlsx','ready'); INSERT INTO public.meters VALUES('old.xlsx','99999','가상 기존','완료','fixture-worker',36,127,now()); INSERT INTO public.custom_markers VALUES(gen_random_uuid(),'old.xlsx',36,127,'가상 기존','fixture-worker',now());");
  console.log("PASS real local stack, candidate SQL, Auth login and private Storage seed");
+ phase="actual public-to-private Storage transition";
+ const anonymous=createClient(api.origin,cfg.ANON_KEY,options);
+ await require("./local-supabase-storage-privacy-check.cjs").checkPrivacyTransition({api:api.origin,service,anon:anonymous,admin,worker,sql,expect,old,mime});
  phase="actual MFA and staging";
  const op=randomUUID(),name="integration.xlsx",prefix="incoming/secure/"+op,path=prefix+".xlsx";
  const rows=[["계기번호","주소","모뎀MAC"],...Array.from({length:371},(_,i)=>[String(i+1).padStart(5,"0"),"가상 "+i,"001122334455"])];
@@ -139,6 +142,9 @@ async function main(){
  assert.equal(expect(await admin.rpc("amimaper_admin_assign_file",{p_target:"fixture-worker",p_expected:"old.xlsx",p_file:name})),name);
  assert((await download(worker,name)).equals(output));
  assert((await worker.storage.from("excels").download("old.xlsx")).error);
+ assert((await worker.storage.from("excels").download("geoCache_old.xlsx.json")).error);
+ assert((await download(worker,"geoCache_"+name+".json")).equals(await download(service,"geoCache_"+name+".json")));
+ console.log("PASS real reassigned worker workbook and GeoCache pair access, former pair denied");
  const saved=expect(await worker.rpc("amimaper_save_status",{p_file:name,p_rows:[{meter_id:"00001",address:"가상 0",lat:36,lng:127}],p_status:"완료",p_no_coord:false}));
  assert.deepEqual(saved,[{meter_id:"00001"}]);
  assert.equal(expect(await worker.from("meters").select("status").eq("data_file",name).eq("meter_id","00001").single()).status,"완료");
@@ -153,6 +159,7 @@ async function main(){
  const stale=createClient(api.origin,cfg.ANON_KEY,{...options,global:{headers:{Authorization:"Bearer "+oldSession.access_token}}});
  const profile=await stale.rpc("amimaper_auth_profile");assert(profile.error||profile.data.length===0);
  assert((await stale.storage.from("excels").download(name)).error);
+ assert((await stale.storage.from("excels").download("geoCache_"+name+".json")).error);
  console.log("PASS actual local Supabase Auth MFA, private Storage, REST pipeline 371 addresses, explicit assignment, status save and revoked session; no live Kakao");
 }
 main().catch(e=>{console.error("Local Supabase integration failed at "+phase+": "+(e.code||e.message));process.exitCode=1;});
