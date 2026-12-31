@@ -3,7 +3,19 @@
 CREATE SCHEMA amimaper_private;
 CREATE TABLE public.users(id text PRIMARY KEY,data_file text,worker_type text,can_view_others boolean,"Group" bigint,category smallint,info text,password text);
 CREATE TABLE amimaper_private.auth_links(auth_user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,legacy_user_id text UNIQUE);
-CREATE TABLE public.meters(data_file text,meter_id text,address text,status text,user_id text,lat double precision,lng double precision,updated_at timestamptz,id uuid PRIMARY KEY DEFAULT gen_random_uuid(),UNIQUE(data_file,meter_id,address));
+CREATE TABLE public.meters(data_file text,meter_id text,address text,status text,user_id text,lat double precision,lng double precision,updated_at timestamptz,id serial PRIMARY KEY,owner_id text);
+-- Mirror the exact pre-hotfix conflict indexes and legacy RPC contract. The
+-- integration installs the existing reviewed migration verbatim before Auth/RLS.
+CREATE UNIQUE INDEX meters_unique_idx ON public.meters(meter_id,address);
+CREATE UNIQUE INDEX meters_unique_dataset ON public.meters(data_file,meter_id,address);
+CREATE FUNCTION public.upsert_meters_admin(rows jsonb) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog','pg_temp' AS $$
+BEGIN
+ INSERT INTO public.meters(meter_id,address,status,owner_id)
+ SELECT value->>'meter_id',value->>'address',value->>'status',value->>'owner_id' FROM jsonb_array_elements(rows)
+ ON CONFLICT(meter_id,address) DO UPDATE SET status=excluded.status;
+END $$;
+REVOKE ALL ON FUNCTION public.upsert_meters_admin(jsonb) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.upsert_meters_admin(jsonb) TO service_role;
 -- Enable the publication before the rest of the integration runs, rather than
 -- immediately before the first subscription. Disposable local stack only.
 DO $$ BEGIN

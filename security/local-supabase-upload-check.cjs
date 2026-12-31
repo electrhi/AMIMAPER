@@ -8,6 +8,7 @@ const XLSX=require("xlsx");
 const {createClient}=require("@supabase/supabase-js");
 const {createLocalAdapters,runOneLocalStep}=require("./admin-upload-local-runner.cjs");
 const {checkLocalRealtime}=require("./local-supabase-realtime-check.cjs");
+const {checkLegacyRpc}=require("./local-supabase-legacy-rpc-check.cjs");
 const mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const dir=__dirname;
 let phase="configuration";
@@ -43,6 +44,8 @@ async function main(){
  phase="fresh application schema";
  assert.equal(sql("SELECT to_regclass('public.users') IS NULL AND to_regclass('amimaper_private.upload_stages') IS NULL;"),"t");
  sql(readFileSync(join(dir,"local-supabase-upload-fixture.sql"),"utf8"));
+ phase="existing status hotfix migration";
+ sql(readFileSync(join(dir,"status-index-migration.sql"),"utf8"));
  // Apply unchanged review candidates, only here on a freshly booted local stack.
  const candidates=["work-rpc","rls-storage","storage-invalidation","auth-profile","admin-assignment","admin-profile-edit","session-guard","password-reset","password-reset-endpoint","admin-upload-stage","admin-upload-validation","admin-upload-output","admin-upload-batch","admin-upload-finalize","admin-upload-register","admin-upload-pipeline","admin-upload-dispatch","realtime-publication"];
  for(const name of candidates){
@@ -139,6 +142,8 @@ async function main(){
  assert.deepEqual(saved,[{meter_id:"00001"}]);
  assert.equal(expect(await worker.from("meters").select("status").eq("data_file",name).eq("meter_id","00001").single()).status,"완료");
  assert.equal(sql("SELECT status FROM public.meters WHERE data_file='old.xlsx' AND meter_id='99999';"),"완료");
+ phase="real legacy administrative RPC contract";
+ await checkLegacyRpc({api:api.origin,anon:cfg.ANON_KEY,service,admin,worker,sql,options});
  phase="real Realtime same-file collaboration and session lifecycle";
  const oldSession=await checkLocalRealtime({api:api.origin,anon:cfg.ANON_KEY,service,admin,worker,sql,password,file:name,expect,options});
  phase="revoked actual session REST and Storage";
