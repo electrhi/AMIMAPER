@@ -270,12 +270,21 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   // Exercise the actual scheduler and Vault on the disposable DB; no hosted job.
   sql("CREATE EXTENSION IF NOT EXISTS pg_cron; CREATE SCHEMA IF NOT EXISTS vault; CREATE EXTENSION IF NOT EXISTS supabase_vault WITH SCHEMA vault;");
   console.log("PASS local scheduler extension prerequisites");
-  // Narrow plaintext access ONLY on this disposable stack. The candidate itself
-  // refuses unsafe grants rather than altering any existing production consumer.
-  sql("REVOKE SELECT ON vault.decrypted_secrets,net.http_request_queue FROM PUBLIC,anon,authenticated,service_role,authenticator;");
-  // Table-level REVOKE does not remove explicit column grants. Remove both on
-  // these two fixture relations only; keep the candidate fail-closed ACL gate.
-  sql("DO $columns$ DECLARE r record; BEGIN FOR r IN SELECT n.nspname,c.relname,a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid IN ('vault.decrypted_secrets'::regclass,'net.http_request_queue'::regclass) AND a.attnum>0 AND NOT a.attisdropped LOOP EXECUTE format('REVOKE SELECT (%I) ON %I.%I FROM PUBLIC,anon,authenticated,service_role,authenticator',r.attname,r.nspname,r.relname); END LOOP; END $columns$;");
+  // Inspect effective grants before changing the two disposable relations.
+  // REVOKE issued by postgres need not remove grants made by a different
+  // grantor. Use the verified local DB container's admin via its Unix socket.
+  // No connection strings, credentials, or row values are printed.
+  const {spawnSync}=require("node:child_process");
+  function fixtureAdmin(input){
+   const check=spawnSync("docker",["exec","-i",ids[0],"psql","-U","supabase_admin","-d","postgres","-X","-q","-A","-t","-v","ON_ERROR_STOP=1"],{input,encoding:"utf8",timeout:15000,maxBuffer:1024*1024});
+   if(check.status!==0)throw Error("Disposable database ACL administration failed (exit "+String(check.status)+")");
+   return check.stdout.trim();
+  }
+  assert.equal(fixtureAdmin("SELECT current_user='supabase_admin' AND (SELECT rolsuper FROM pg_roles WHERE rolname=current_user);"),"t","Expected disposable superuser");
+  const plainAcl=()=>sql("SELECT jsonb_agg(jsonb_build_object('role',rolname,'vault',has_any_column_privilege(oid,'vault.decrypted_secrets','SELECT'),'queue',has_any_column_privilege(oid,'net.http_request_queue','SELECT'),'read_all',pg_has_role(oid,'pg_read_all_data','USAGE')) ORDER BY rolname) FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role','authenticator');");
+  console.log("Fixture plaintext ACL before: "+plainAcl());
+  fixtureAdmin("BEGIN; DO $acl$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT n.nspname,c.relname,a.attname,x.grantor,x.grantee FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace CROSS JOIN LATERAL (SELECT NULL::name AS attname,c.relacl AS acl UNION ALL SELECT a.attname,a.attacl FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped) a CROSS JOIN LATERAL aclexplode(a.acl) x WHERE c.oid IN ('vault.decrypted_secrets'::regclass,'net.http_request_queue'::regclass) AND x.privilege_type='SELECT' AND x.grantee<>c.relowner AND (x.grantee=0 OR EXISTS(SELECT 1 FROM pg_roles z WHERE z.rolname IN ('anon','authenticated','service_role','authenticator') AND CASE WHEN x.grantee=0 THEN false ELSE pg_has_role(z.oid,x.grantee,'USAGE') END)) LOOP EXECUTE format('SET LOCAL ROLE %I',pg_get_userbyid(r.grantor)); EXECUTE format('REVOKE SELECT%s ON %I.%I FROM %s CASCADE',CASE WHEN r.attname IS NULL THEN '' ELSE format(' (%I)',r.attname) END,r.nspname,r.relname,CASE WHEN r.grantee=0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END); RESET ROLE; END LOOP; END $acl$; COMMIT;");
+  console.log("Fixture plaintext ACL after: "+plainAcl());
   console.log("PASS local plaintext relation grant setup");
   const scheduler=require("node:fs").readFileSync(require("node:path").join(__dirname,"storage-webhook-scheduler-candidate.sql"),"utf8").trimEnd();
   assert(scheduler.endsWith("ROLLBACK;"));
@@ -283,6 +292,7 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   console.log("PASS scheduler candidate SQL installation");
   for(const role of ["anon","authenticated","service_role","authenticator"]){
    const acl=JSON.parse(sql("SELECT jsonb_build_object('tick',has_function_privilege('"+role+"','amimaper_private.storage_webhook_scheduler_tick()','EXECUTE'),'schedule',has_function_privilege('"+role+"','amimaper_private.storage_webhook_schedule(text)','EXECUTE'),'vault',has_any_column_privilege('"+role+"','vault.decrypted_secrets','SELECT'),'queue',has_any_column_privilege('"+role+"','net.http_request_queue','SELECT'));"));
+   console.log("Scheduler ACL "+role+": "+JSON.stringify(acl));
    assert.deepEqual(acl,{tick:false,schedule:false,vault:false,queue:false},"Unexpected scheduler ACL: "+role);
   }
   console.log("PASS scheduler API and plaintext ACL checks");
