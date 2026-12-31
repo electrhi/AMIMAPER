@@ -168,11 +168,11 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
   // Bounded automatic retry fixture: a durable event ledger is independent of
   // pg_net response retention. Never retry authentication failures.
-  sql("CREATE TABLE amimaper_private.fixture_retry_ledger(event_id bigint PRIMARY KEY,request_id bigint NOT NULL,attempts integer NOT NULL CHECK(attempts BETWEEN 1 AND 3),state text NOT NULL CHECK(state IN ('pending','done','exhausted','rejected'))); ALTER TABLE amimaper_private.fixture_retry_ledger ENABLE ROW LEVEL SECURITY; REVOKE ALL ON amimaper_private.fixture_retry_ledger FROM PUBLIC,anon,authenticated,service_role;");
+  sql("CREATE TABLE amimaper_private.fixture_retry_ledger(event_id bigint PRIMARY KEY,request_id bigint NOT NULL,attempts integer NOT NULL CHECK(attempts BETWEEN 1 AND 3),response_deadline timestamptz NOT NULL DEFAULT (clock_timestamp()+interval '45 seconds'),state text NOT NULL CHECK(state IN ('pending','done','exhausted','rejected'))); ALTER TABLE amimaper_private.fixture_retry_ledger ENABLE ROW LEVEL SECURITY; REVOKE ALL ON amimaper_private.fixture_retry_ledger FROM PUBLIC,anon,authenticated,service_role;");
   const retryHeaders=headers;
-  sql("CREATE FUNCTION amimaper_private.fixture_retry_tick() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $retry$ DECLARE j record; next_id bigint; sent integer:=0; BEGIN FOR j IN SELECT l.event_id,l.attempts,e.payload,r.status_code,r.timed_out,r.error_msg FROM amimaper_private.fixture_retry_ledger l JOIN amimaper_private.fixture_storage_events e ON e.id=l.event_id JOIN net._http_response r ON r.id=l.request_id WHERE l.state='pending' FOR UPDATE OF l SKIP LOCKED LOOP IF j.status_code BETWEEN 200 AND 299 AND NOT coalesce(j.timed_out,false) AND j.error_msg IS NULL THEN UPDATE amimaper_private.fixture_retry_ledger SET state='done' WHERE event_id=j.event_id; ELSIF NOT (coalesce(j.status_code BETWEEN 500 AND 599,false) OR coalesce(j.status_code=429,false) OR coalesce(j.timed_out,false) OR j.error_msg IS NOT NULL) THEN UPDATE amimaper_private.fixture_retry_ledger SET state='rejected' WHERE event_id=j.event_id; ELSIF j.attempts>=3 THEN UPDATE amimaper_private.fixture_retry_ledger SET state='exhausted' WHERE event_id=j.event_id; ELSE next_id:=net.http_post(url:="+quote(url)+",body:=j.payload,headers:="+retryHeaders+",timeout_milliseconds:=15000); UPDATE amimaper_private.fixture_retry_ledger SET request_id=next_id,attempts=attempts+1 WHERE event_id=j.event_id; sent:=sent+1; END IF; END LOOP; RETURN sent; END $retry$; REVOKE ALL ON FUNCTION amimaper_private.fixture_retry_tick() FROM PUBLIC,anon,authenticated,service_role;");
+  sql("CREATE FUNCTION amimaper_private.fixture_retry_tick() RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $retry$ DECLARE j record; next_id bigint; sent integer:=0; BEGIN FOR j IN SELECT l.event_id,l.attempts,e.payload,r.id AS response_id,r.status_code,r.timed_out,r.error_msg FROM amimaper_private.fixture_retry_ledger l JOIN amimaper_private.fixture_storage_events e ON e.id=l.event_id LEFT JOIN net._http_response r ON r.id=l.request_id WHERE l.state='pending' AND (r.id IS NOT NULL OR l.response_deadline<=clock_timestamp()) FOR UPDATE OF l SKIP LOCKED LOOP IF j.status_code BETWEEN 200 AND 299 AND NOT coalesce(j.timed_out,false) AND j.error_msg IS NULL THEN UPDATE amimaper_private.fixture_retry_ledger SET state='done' WHERE event_id=j.event_id; ELSIF NOT (j.response_id IS NULL OR coalesce(j.status_code BETWEEN 500 AND 599,false) OR coalesce(j.status_code=429,false) OR coalesce(j.timed_out,false) OR j.error_msg IS NOT NULL) THEN UPDATE amimaper_private.fixture_retry_ledger SET state='rejected' WHERE event_id=j.event_id; ELSIF j.attempts>=3 THEN UPDATE amimaper_private.fixture_retry_ledger SET state='exhausted' WHERE event_id=j.event_id; ELSE next_id:=net.http_post(url:="+quote(url)+",body:=j.payload,headers:="+retryHeaders+",timeout_milliseconds:=15000); UPDATE amimaper_private.fixture_retry_ledger SET request_id=next_id,attempts=attempts+1,response_deadline=clock_timestamp()+interval '45 seconds' WHERE event_id=j.event_id; sent:=sent+1; END IF; END LOOP; RETURN sent; END $retry$; REVOKE ALL ON FUNCTION amimaper_private.fixture_retry_tick() FROM PUBLIC,anon,authenticated,service_role;");
   const tick=()=>Number(sql("SELECT amimaper_private.fixture_retry_tick();"));
-  const track=id=>sql("INSERT INTO amimaper_private.fixture_retry_ledger SELECT event_id,request_id,1,'pending' FROM amimaper_private.fixture_http_attempts WHERE request_id="+id+";");
+  const track=id=>sql("INSERT INTO amimaper_private.fixture_retry_ledger(event_id,request_id,attempts,state) SELECT event_id,request_id,1,'pending' FROM amimaper_private.fixture_http_attempts WHERE request_id="+id+";");
   const ledger=id=>JSON.parse(sql("SELECT jsonb_build_object('request',l.request_id::text,'attempts',l.attempts,'state',l.state) FROM amimaper_private.fixture_retry_ledger l JOIN amimaper_private.fixture_http_attempts a ON a.event_id=l.event_id WHERE a.request_id="+id+";"));
   fail=true;
   const retryStart=await automatic(()=>bucket.update(file,third,{contentType:mime,upsert:false}),503);
@@ -195,6 +195,30 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
   // Restore using a fresh valid Storage event, never an exhausted stale payload.
   await automatic(()=>bucket.update(file,second,{contentType:mime,upsert:false}));
   assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+  // A completed request whose pg_net response is lost must not remain pending
+  // forever. Use a real HTTP failure, then remove only its fixture response.
+  fail=true;
+  const missing=await automatic(()=>bucket.update(file,third,{contentType:mime,upsert:false}),503);
+  track(missing);
+  sql("DELETE FROM net._http_response WHERE id="+missing+";");
+  assert.equal(tick(),0,"Do not retry before the response deadline");
+  assert.equal(ledger(missing).attempts,1);
+  sql("UPDATE amimaper_private.fixture_retry_ledger SET response_deadline=clock_timestamp()-interval '1 second' WHERE request_id="+missing+";");
+  fail=false;
+  assert.equal(tick(),1);const recovered=ledger(missing);
+  assert.equal(recovered.attempts,2);await result(recovered.request,204);
+  assert.equal(tick(),0);assert.equal(ledger(missing).state,"done");
+  assert.deepEqual(inventory(),[{meter_id:"01003",lat:36.3,lng:127.3,no_coord:false}]);
+  // A fresh event restores the second workbook; use its captured payload for
+  // a real unauthorized request and prove it is terminal, not retried.
+  const valid=await automatic(()=>bucket.update(file,second,{contentType:mime,upsert:false}));
+  const bad=sql("INSERT INTO amimaper_private.fixture_http_attempts(event_id,request_id) SELECT e.id,net.http_post(url:="+quote(url)+",body:=e.payload,headers:="+quote(JSON.stringify({"Content-Type":"application/json",Authorization:"Bearer invalid"}))+"::jsonb,timeout_milliseconds:=15000) FROM amimaper_private.fixture_storage_events e JOIN amimaper_private.fixture_http_attempts a ON a.event_id=e.id WHERE a.request_id="+valid+" RETURNING request_id;");
+  const beforeDenied=generation();await result(bad,401);track(bad);
+  assert.equal(tick(),0);assert.equal(ledger(bad).state,"rejected");
+  assert.equal(tick(),0);assert.equal(ledger(bad).attempts,1);
+  assert.equal(generation(),beforeDenied);
+  assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+  console.log("PASS real pg_net lost response deadline recovery and terminal HTTP 401 without retry");
   sql("DROP FUNCTION amimaper_private.fixture_retry_tick();");
   console.log("PASS real pg_net bounded retry, successful third attempt, terminal exhaustion, duplicate tick suppression and fresh-event recovery");
   await automatic(()=>bucket.upload(cacheName,Buffer.from("{}"),{contentType:"application/json",upsert:false}));
