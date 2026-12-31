@@ -365,6 +365,9 @@ async function checkLocalStorageEvents({api,service,admin,worker,sql,expect}){
    fixtureAdmin("DROP DATABASE IF EXISTS "+restoreDb+";");
    backupTool(["rm","-f",archive]);
   }
+  await require("./local-supabase-storage-backup-check.cjs").checkStorageBackup({api,service,admin,worker,expect});
+  assert.deepEqual(outbox(),paused,"Storage restore must not consume the pending event");
+  assert.equal(snapshotExisting(),baseline,"Storage backup changed existing records");
   // Restart only the named candidate job. Pending data must reconcile without
   // restoring old production rows or rewriting the source Storage object.
   const resumedJob=sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_schedule('5 seconds');");
