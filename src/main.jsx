@@ -1716,6 +1716,8 @@ function App() {
   const [loggedIn, setLoggedIn] = useState(false);
   const [previewUser, setPreviewUser] = useState(null);
   const previewBusyRef = useRef(false);
+  const [previewBusy, setPreviewBusy] = useState(AUTH_MAP_PREVIEW);
+  const setPreviewTransition = (busy) => { previewBusyRef.current = busy; setPreviewBusy(busy); };
   const secureMapActiveRef = useRef(false);
   const secureAuthIdRef = useRef(null);
   const secureRestoreAttemptedRef = useRef(false);
@@ -2415,7 +2417,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
     e.preventDefault();
     if (AUTH_PREVIEW) {
       if (previewBusyRef.current) return;
-      previewBusyRef.current = true;
+      setPreviewTransition(true);
       try {
         await signInPreview(user.trim(), password);
         if (AUTH_MAP_PREVIEW) await enterVerifiedWorkerMap();
@@ -2427,7 +2429,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
         try { await signOutPreview(); } catch {}
         alert("신규 인증 테스트 로그인 실패");
       }
-      finally { setPassword(""); previewBusyRef.current = false; }
+      finally { setPassword(""); setPreviewTransition(false); }
       return;
     }
     debugLog("[DEBUG][LOGIN] 로그인 시도");
@@ -2468,13 +2470,13 @@ const fetchMetersStatusByIds = async (meterIds) => {
     if (AUTH_MAP_PREVIEW) {
       secureMapActiveRef.current = false;
       secureAuthIdRef.current = null;
-      previewBusyRef.current = true;
+      setPreviewTransition(true);
       metersFetchSeqRef.current++;
       customMarkersFetchSeqRef.current++;
       invalidateExcelCache();
       // Existing synchronous cleanup below removes all map state immediately.
       // Reload after sign-out also clears the phone-support module cache.
-      void signOutPreview().then(() => window.location.reload()).catch(() => alert("인증 로그아웃 실패: 다시 시도해주세요.")).finally(() => { previewBusyRef.current = false; });
+      void signOutPreview().then(() => window.location.reload()).catch(() => { alert("인증 로그아웃 실패: 다시 시도해주세요."); setPreviewTransition(false); });
     }
     debugLog("[DEBUG][AUTH] 로그아웃");
 
@@ -2574,10 +2576,10 @@ const fetchMetersStatusByIds = async (meterIds) => {
           if (secureRestoreAttemptedRef.current || loggedIn) return;
           secureRestoreAttemptedRef.current = true;
           if (previewBusyRef.current) return;
-          previewBusyRef.current = true;
+          setPreviewTransition(true);
           try { if (await restorePreviewSession()) await enterVerifiedWorkerMap(); }
           catch { secureMapActiveRef.current=false; invalidateExcelCache(); setData([]); setCurrentUser(null); try { await signOutPreview(); } catch {} }
-          finally { previewBusyRef.current=false; }
+          finally { setPreviewTransition(false); }
         } else {
           try { setPreviewUser(await restorePreviewSession()); }
           catch { setPreviewUser(null); }
@@ -5096,6 +5098,8 @@ useEffect(() => {
 
             <button
               type="submit"
+              disabled={AUTH_PREVIEW && previewBusy}
+              aria-busy={AUTH_PREVIEW && previewBusy}
               style={{
                 width: "100%",
                 marginTop: "4px",

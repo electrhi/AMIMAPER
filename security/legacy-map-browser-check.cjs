@@ -256,29 +256,36 @@ const XLSX = require("xlsx");
   if(secure){
    profileMode="reassigned";
    const readsBefore=mapReads;
+   const reassignmentReload=page.waitForEvent("load");
    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
    await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
    assert.equal(await page.locator("#map").count(),0);
    await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
    assert.equal(mapReads,readsBefore);
-   console.log("PASS actual authenticated map clears on assignment change");
+   await reassignmentReload;
+   assert.equal(await page.locator("#map").count(),0);
+   console.log("PASS actual authenticated map clears on assignment change and completes reload");
    profileMode="linked";
    await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
    await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
    await page.getByRole("button",{name:"로그인",exact:true}).click();
    await verifyPersisted();
   }
+  const logoutReload=secure?page.waitForEvent("load"):null;
   await page.getByRole("button",{name:"로그아웃",exact:true}).click();
   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
   if(secure){
+   await logoutReload;
    await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
    assert.equal(legacyLogins,0);assert.equal(secureWrites,2);assert(logout>=1);
   }
   await page.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await page.getByRole("button",{name:"로그인",exact:true}).click();await verifyPersisted();
+  const finalLogoutReload=secure?page.waitForEvent("load"):null;
   await page.getByRole("button",{name:"로그아웃",exact:true}).click();
   await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+  if(secure)await finalLogoutReload;
   if(secure)await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
   console.log("PASS status hotfix preserved in both auth modes: rejection, empty acknowledgment, reload and relogin");
   assert.deepEqual(errors,[]);
@@ -306,7 +313,9 @@ const XLSX = require("xlsx");
    profileMode="linked";
   }
   if(secure){
+   const phoneLogoutReload=phonePage.waitForEvent("load");
    await phonePage.getByRole("button",{name:"로그아웃",exact:true}).click();
+   await phoneLogoutReload;
    await phonePage.getByRole("button",{name:"로그인",exact:true}).waitFor();
    await phonePage.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
    await phonePage.close();profileMode="adminReadOnly";
