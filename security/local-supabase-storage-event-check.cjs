@@ -464,6 +464,34 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
    assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
    console.log("PASS reusable webhook HTTP server, real service REST existence and Storage adapter, auth and deletion preservation");
+   // Measure the complete worker path with real HTTP, Storage, two snapshots
+   // and atomic SQL publication. Synthetic rows only, not production data.
+   const n=10000,largeRows=[["계기번호","주소","lat","lng"]],largeCache={};
+   for(let i=1;i<=n;i++){
+    const address="가상 성능검증동 "+i+"-5";
+    largeRows.push([String(i).padStart(11,"0"),address,36,127]);
+    largeCache[address]={lat:37,lng:128};
+   }
+   const largeBook=XLSX.utils.book_new();
+   XLSX.utils.book_append_sheet(largeBook,XLSX.utils.aoa_to_sheet(largeRows),"fixture");
+   const largeBytes=XLSX.write(largeBook,{type:"buffer",bookType:"xlsx"});
+   const cacheBytes=Buffer.from(JSON.stringify(largeCache));
+   expect(await bucket.upload(file,largeBytes,{contentType:mime,upsert:false}));
+   expect(await bucket.upload(cacheName,cacheBytes,{contentType:"application/json",upsert:false}));
+   const perf=require("node:perf_hooks").performance;
+   const rssBefore=process.memoryUsage().rss,maxBefore=process.resourceUsage().maxRSS,start=perf.now();
+   assert.equal(adapterTick(),1);
+   await result(outbox().request,204);
+   const elapsed=perf.now()-start;
+   assert.equal(adapterTick(),0);assert.equal(outbox().state,"done");
+   const counts=JSON.parse(sql("SELECT jsonb_build_object('total',count(*),'matched',count(*) FILTER(WHERE NOT no_coord AND lat=37 AND lng=128 AND meter_id= lpad(split_part(split_part(address,' ',3),'-',1),11,'0'))) FROM amimaper_private.meter_inventory WHERE data_file='webhook-fixture.xlsx';"));
+   assert.deepEqual(counts,{total:n,matched:n});
+   assert.equal(snapshotExisting(),baseline,"Large webhook changed unrelated data");
+   console.log("PASS full webhook performance "+JSON.stringify({rows:n,workbookBytes:largeBytes.length,cacheBytes:cacheBytes.length,elapsedMs:Math.round(elapsed),rssBeforeMiB:Math.round(rssBefore/1048576),rssAfterMiB:Math.round(process.memoryUsage().rss/1048576),processHighWaterBeforeMiB:Math.round(maxBefore/1024),processHighWaterAfterMiB:Math.round(process.resourceUsage().maxRSS/1024),httpTimeoutMs:15000}));
+   expect(await bucket.remove([file,cacheName]));
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
+
   }finally{adapterServer.closeAllConnections();await new Promise(resolve=>adapterServer.close(resolve));}
   sql("DROP TRIGGER amimaper_storage_webhook_enqueue ON storage.objects;");
   console.log("PASS reusable Storage outbox capture, coalescing, private ACL, backoff, pg_net recovery, deletion and preservation");
