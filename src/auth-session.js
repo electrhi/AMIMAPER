@@ -1,10 +1,13 @@
 import { createClient } from "@supabase/supabase-js";
+import { signInWithLegacyIdPreview } from "./auth-login-id.js";
 
 // Deliberately not imported by the production application yet.
 // This client must not be used for business data until RLS is ready.
 let client;
 export const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 export const AUTH_MAP_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW === "true";
+export const LEGACY_ID_PREVIEW = import.meta.env.VITE_AMIMAPER_LEGACY_ID_PREVIEW === "true";
+if (LEGACY_ID_PREVIEW && (!AUTH_PREVIEW || !AUTH_MAP_PREVIEW)) throw Error("Legacy ID preview requires isolated Auth map");
 if (AUTH_MAP_PREVIEW && (!AUTH_PREVIEW || import.meta.env.VITE_AMIMAPER_WORK_RPC_PREVIEW !== "true")) throw Error("Map preview requires isolated Auth and work RPC previews");
 function authClient() {
   if (!AUTH_PREVIEW) {
@@ -28,7 +31,10 @@ function authClient() {
 }
 
 export async function signInPreview(email, password) {
-  const { data, error } = await authClient().auth.signInWithPassword({ email, password });
+  const c = authClient();
+  const { data, error } = LEGACY_ID_PREVIEW
+    ? await signInWithLegacyIdPreview(c,email,password)
+    : await c.auth.signInWithPassword({ email, password });
   if (error || !data.session) throw new Error("Auth login failed");
   return { id: data.user.id };
 }

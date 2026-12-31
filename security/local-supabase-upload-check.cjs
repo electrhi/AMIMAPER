@@ -80,6 +80,8 @@ async function main(){
  phase="actual public-to-private Storage transition";
  const anonymous=createClient(api.origin,cfg.ANON_KEY,options);
  await require("./local-supabase-storage-privacy-check.cjs").checkPrivacyTransition({api:api.origin,service,anon:anonymous,admin,worker,sql,expect,old,mime});
+ phase="actual existing-ID Auth compatibility";
+ await require("./local-supabase-auth-id-check.cjs").checkAuthId({api:api.origin,anonKey:cfg.ANON_KEY,service,sql,expect,options});
  phase="actual MFA and staging";
  const op=randomUUID(),name="integration.xlsx",prefix="incoming/secure/"+op,path=prefix+".xlsx";
  const rows=[["계기번호","주소","모뎀MAC"],...Array.from({length:371},(_,i)=>[String(i+1).padStart(5,"0"),"가상 "+i,"001122334455"])];

@@ -4,7 +4,7 @@ import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
-import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, LEGACY_ID_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
 import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
 import { stageAdminWorkbook, readAdminUploadProgress } from "./admin-upload-preview.js";
 import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
@@ -5030,7 +5030,7 @@ useEffect(() => {
                 color: "#777",
               }}
             >
-              {AUTH_PREVIEW ? "신규 인증 테스트: 이메일과 비밀번호를 입력해주세요" : "아이디와 비밀번호를 입력해주세요"}
+              {AUTH_PREVIEW && !LEGACY_ID_PREVIEW ? "신규 인증 테스트: 이메일과 비밀번호를 입력해주세요" : "아이디와 비밀번호를 입력해주세요"}
             </div>
           </div>
 

@@ -18,6 +18,10 @@ jobs:
             map_preview: "false"
           - preview: "true"
             map_preview: "true"
+            legacy_id: "false"
+          - preview: "true"
+            map_preview: "true"
+            legacy_id: "true"
     env:
       VITE_SUPABASE_URL: http://127.0.0.1:54321
       VITE_SUPABASE_KEY: dummy-public-build-key
@@ -26,6 +30,7 @@ jobs:
       VITE_AMIMAPER_AUTH_ADMIN_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_WORK_RPC_PREVIEW: ${{ matrix.preview }}
       VITE_AMIMAPER_AUTH_MAP_PREVIEW: ${{ matrix.map_preview }}
+      VITE_AMIMAPER_LEGACY_ID_PREVIEW: ${{ matrix.legacy_id || 'false' }}
       VITE_AMIMAPER_PASSWORD_RESET_PREVIEW: ${{ matrix.map_preview }}
       VITE_AMIMAPER_UPLOAD_STAGE_PREVIEW: ${{ matrix.map_preview }}
     steps:

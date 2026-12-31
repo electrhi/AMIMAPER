@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const XLSX = require("xlsx");
 (async()=>{
  const secure=process.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW==="true";
+ const legacyIdMode=process.env.VITE_AMIMAPER_LEGACY_ID_PREVIEW==="true";
  const browser=await chromium.launch({headless:true});
  try{
   const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
@@ -19,6 +20,8 @@ const XLSX = require("xlsx");
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
+  const loginIdentifier=legacyIdMode?account.id:authUser.email;
+  const expectedEmail=legacyIdMode?require("node:crypto").createHash("sha256").update(account.id).digest("hex")+"@amimaper.example.com":authUser.email;
   const tokenFor=aal=>[Buffer.from(JSON.stringify({alg:"HS256",typ:"JWT"})).toString("base64url"),Buffer.from(JSON.stringify({sub:authUser.id,aal,amr:[{method:"password",timestamp:Math.floor(Date.now()/1000)},...(aal==="aal2"?[{method:"totp",timestamp:Math.floor(Date.now()/1000)}]:[])],exp:Math.floor(Date.now()/1000)+3600})).toString("base64url"),Buffer.alloc(32,7).toString("base64url")].join(".");
   const jwt=tokenFor("aal1"),jwt2=tokenFor("aal2");
   const factor={id:"11111111-1111-4111-8111-111111111111",factor_type:"totp",status:"verified",friendly_name:"fixture OTP",created_at:"2026-01-01T00:00:00Z",updated_at:"2026-01-01T00:00:00Z"};
@@ -52,7 +55,10 @@ const XLSX = require("xlsx");
    const reply=(status,body)=>route.fulfill({status,headers,contentType:"application/json",body:JSON.stringify(body)});
    if(req.method()==="OPTIONS")return reply(200,{});
    if(secure){
-    if(u.pathname==="/auth/v1/token")return reply(200,{access_token:adminAal==="aal2"?jwt2:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:userFor()});
+    if(u.pathname==="/auth/v1/token"){
+     if(u.searchParams.get("grant_type")==="password"){assert.equal(req.postDataJSON().email,expectedEmail);assert.equal(req.postDataJSON().password,account.password);}
+     return reply(200,{access_token:adminAal==="aal2"?jwt2:jwt,refresh_token:"mock-refresh",token_type:"bearer",expires_in:3600,user:userFor()});
+    }
     if(u.pathname==="/auth/v1/user")return reply(200,userFor());
     if(u.pathname===("/auth/v1/factors/"+factor.id+"/challenge"))return reply(200,{id:"fixture-challenge",type:"totp",expires_at:Math.floor(Date.now()/1000)+60});
     if(u.pathname===("/auth/v1/factors/"+factor.id+"/verify")){
@@ -159,7 +165,7 @@ const XLSX = require("xlsx");
    await page.evaluate(()=>localStorage.setItem("amimap_user_id","forged-legacy-id"));
    for(const mode of ["unlinked","admin"]){
     profileMode=mode;
-    await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+    await page.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
     await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
     await page.getByRole("button",{name:"로그인",exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('input[type=password]')?.value==="");
@@ -168,7 +174,7 @@ const XLSX = require("xlsx");
    }
    profileMode="linked";
   }
-  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
+  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?loginIdentifier:account.id);
   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await page.getByRole("button",{name:"로그인",exact:true}).click();
   await page.locator("#map").waitFor();
@@ -266,7 +272,7 @@ const XLSX = require("xlsx");
    assert.equal(await page.locator("#map").count(),0);
    console.log("PASS actual authenticated map clears on assignment change and completes reload");
    profileMode="linked";
-   await page.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+   await page.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
    await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
    await page.getByRole("button",{name:"로그인",exact:true}).click();
    await verifyPersisted();
@@ -279,7 +285,7 @@ const XLSX = require("xlsx");
    await page.waitForFunction(()=>!Object.keys(localStorage).some(k=>k.startsWith("amimaper-auth-preview-v1")&&localStorage.getItem(k)?.includes("access_token")));
    assert.equal(legacyLogins,0);assert.equal(secureWrites,2);assert(logout>=1);
   }
-  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
+  await page.getByPlaceholder("아이디를 입력하세요").fill(secure?loginIdentifier:account.id);
   await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await page.getByRole("button",{name:"로그인",exact:true}).click();await verifyPersisted();
   const finalLogoutReload=secure?page.waitForEvent("load"):null;
@@ -294,7 +300,7 @@ const XLSX = require("xlsx");
   account.info="OFF";profileMode="linked";
   const phonePage=await context.newPage();phonePage.on("pageerror",e=>errors.push(e.message));phonePage.on("dialog",d=>d.accept());
   await phonePage.goto("http://127.0.0.1:4173");
-  await phonePage.getByPlaceholder("아이디를 입력하세요").fill(secure?authUser.email:account.id);
+  await phonePage.getByPlaceholder("아이디를 입력하세요").fill(secure?loginIdentifier:account.id);
   await phonePage.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
   await phonePage.getByRole("button",{name:"로그인",exact:true}).click();
   await phonePage.locator("#map").waitFor();
@@ -321,7 +327,7 @@ const XLSX = require("xlsx");
    await phonePage.close();profileMode="adminReadOnly";
    const adminPage=await context.newPage();adminPage.on("pageerror",e=>errors.push(e.message));adminPage.on("dialog",d=>d.accept());
    await adminPage.goto("http://127.0.0.1:4173");
-   await adminPage.getByPlaceholder("아이디를 입력하세요").fill(authUser.email);
+   await adminPage.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
    await adminPage.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
    await adminPage.getByRole("button",{name:"로그인",exact:true}).click();
    await adminPage.getByText("fixture-location-worker",{exact:true}).waitFor();
@@ -392,5 +398,6 @@ const XLSX = require("xlsx");
   assert.deepEqual(errors,[]);
   console.log("PASS actual map contact privacy and phone lookup"+(secure?" with changed-profile denial":""));
   console.log("PASS actual "+(secure?"authenticated":"legacy")+" map login, masked clipboard, MAC copy, status writes, no-coordinate list, filter controls and reload");
+  if(legacyIdMode)console.log("PASS username-compatible map browser flow and exact Auth alias request");
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
