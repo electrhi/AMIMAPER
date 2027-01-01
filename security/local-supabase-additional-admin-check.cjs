@@ -58,9 +58,10 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   assert.equal(state(recycled),"invalidated");
   assert.equal((await confirm(client,recycled)).error?.code,"42501");
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE legacy_user_id IN ("+ids.map(q).join(",")+");"),"1");
+  const replacement=await require("./local-supabase-admin-lost-mfa-check.cjs").checkLostMfa({api,anonKey,service,admin,worker,client,sql,expect,options,totp,target:ids[0],authId,factor});
   // Removing the only verified factor must not grant password-only access.
   const staleToken=expect(await client.auth.getSession()).session.access_token;
-  expect(await client.auth.mfa.unenroll({factorId:factor.id}));
+  expect(await client.auth.mfa.unenroll({factorId:replacement.id}));
   const stale=createClient(api,anonKey,{...options,global:{headers:{Authorization:"Bearer "+staleToken}}});
   const p=await stale.rpc("amimaper_auth_profile");assert(p.error||p.data.length===0);
   assert((await stale.storage.from("excels").download("old.xlsx")).error);
@@ -68,7 +69,7 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   console.log("PASS actual additional administrator owner reservation, existing administrator MFA approval, target MFA confirmation, expired and recycled reservation denial");
  }finally{
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_first_login_recovery_approvals WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+ids.map(q).join(",")+");");
+  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_first_login_recovery_approvals WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_id IN ("+ids.map(q).join(",")+");");
   if(authId)expect(await service.auth.admin.deleteUser(authId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),baseline);
  }
