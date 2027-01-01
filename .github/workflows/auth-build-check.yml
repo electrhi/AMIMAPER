@@ -60,6 +60,7 @@ jobs:
       - run: node --experimental-default-type=module security/admin-assignment-check.mjs
       - run: node security/password-reset-service-check.mjs
       - run: node security/password-reset-http-check.mjs
+      - run: node security/credential-handoff-check.cjs
       - run: node --experimental-default-type=module security/admin-upload-preview-check.mjs
       - run: node security/admin-upload-validation-check.cjs
       - run: node security/admin-upload-prepare-check.cjs

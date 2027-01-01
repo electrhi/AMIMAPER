@@ -3,6 +3,7 @@ const assert=require("node:assert/strict");
 const {randomUUID,randomBytes}=require("node:crypto");
 const {createClient}=require("@supabase/supabase-js");
 const {provisionLocalWorker}=require("./auth-provision-local-candidate.cjs");
+const {createCredentialHandoff,provisionLocalWorkerForHandoff}=require("./credential-handoff-local.cjs");
 async function checkProvision({api,anonKey,service,admin,worker,sql,expect,options}){
  const {legacyIdPreviewEmail,signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
  const ids=["fixture-provision-ok","fixture-provision-fail","fixture-provision-collision","fixture-provision-rename","fixture-provision-unknown","fixture-provision-password-fail"];
@@ -10,6 +11,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
  const names=ids.map(q).join(",");
  const baseline=sql("SELECT count(*) FROM amimaper_private.auth_links;");
  const client=createClient(api,anonKey,options),anon=createClient(api,anonKey,options);
+ const handoff=createCredentialHandoff({api});
  const provision=(target,operationId=randomUUID(),svc=service,caller=admin)=>provisionLocalWorker({api,caller,service:svc},{target,operationId});
  const state=op=>sql("SELECT state FROM amimaper_private.auth_provision_jobs WHERE operation_id="+q(op)+";");
  const create=async(target,op,password)=>expect(await service.auth.admin.createUser({email:await legacyIdPreviewEmail(target),password,email_confirm:true,app_metadata:{amimaper_provision_operation:op}})).user;
@@ -22,10 +24,18 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   assert.equal((await admin.rpc("amimaper_reserve_auth_provision",{p_target:"fixture-admin",p_operation:randomUUID()})).error?.code,"42501");
   assert.equal((await admin.rpc("amimaper_reserve_auth_provision",{p_target:ids[4],p_operation:randomUUID()})).error?.code,"42501");
   assert.equal((await admin.rpc("amimaper_finish_auth_provision",{p_operation:randomUUID(),p_auth_user:randomUUID()})).error?.code,"42501");
-  const ok=await provision(ids[0]);
-  assert.equal(state(ok.operationId),"linked");
-  expect(await signInWithLegacyIdPreview(client,ids[0],ok.password));
-  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target:ids[0],initialPassword:ok.password,workbook:true});
+  const ok=await provisionLocalWorkerForHandoff({api,caller:admin,service,handoff},{target:ids[0],operationId:randomUUID()});
+  assert.equal(state(ok.operationId),"linked");assert(!("password" in ok));
+  assert.throws(()=>handoff.claim({...ok,recipientVerified:false}),/HANDOFF_UNAVAILABLE/);
+  assert.throws(()=>handoff.claim({...ok,target:ids[1],recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  const initialPassword=handoff.claim({...ok,recipientVerified:true});
+  assert.throws(()=>handoff.claim({...ok,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  assert.equal(handoff.audit()[0].state,"consumed");
+  assert(!JSON.stringify(handoff.audit()).includes(initialPassword));
+  assert(!JSON.stringify(handoff.audit()).includes(ok.claimCode));
+  expect(await signInWithLegacyIdPreview(client,ids[0],initialPassword));
+  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target:ids[0],initialPassword,workbook:true});
+  console.log("PASS real MFA worker issuance through one-time credential handoff and forced fresh password login");
   assert.equal(expect(await client.rpc("amimaper_auth_profile"))[0].id,ids[0]);
   expect(await client.storage.from("excels").download("old.xlsx"));
   await assert.rejects(provision(ids[0]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
@@ -47,7 +57,8 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   await client.auth.signOut({scope:"local"});
   const failed=randomUUID();let created;
   const failService={auth:{admin:{createUser:async args=>{const r=await service.auth.admin.createUser(args);created=r.data?.user;return r;}}},rpc:async()=>({error:{code:"fixture-failure"}})};
-  await assert.rejects(provision(ids[1],failed,failService),/PROVISION_PENDING_REVIEW/);
+  await assert.rejects(provisionLocalWorkerForHandoff({api,caller:admin,service:failService,handoff},{target:ids[1],operationId:failed}),/PROVISION_PENDING_REVIEW/);
+  assert(!handoff.audit().some(r=>r.operationId===failed));
   assert(created?.id);assert.equal(state(failed),"pending");
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE legacy_user_id="+q(ids[1])+";"),"0");
   await assert.rejects(provision(ids[1]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
@@ -71,6 +82,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   assert((await client.storage.from("excels").download("old.xlsx")).error);
   console.log("PASS real MFA worker provisioning, duplicate and existing alias denial, uncertain creation pending review and recycled identity denial");
  }finally{
+  handoff.close();
   await client.auth.signOut({scope:"local"});
   sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+");");
   for(const id of ids){
