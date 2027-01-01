@@ -4,7 +4,7 @@ function createAuditedAdminHandoff({api,journal,ttlMs=600000}){
  const inner=createCredentialHandoff({api,ttlMs});
  if(!journal||typeof journal.issue!=="function"||typeof journal.consume!=="function"||typeof journal.retire!=="function")throw Error("INVALID_JOURNAL");
  async function issue({operationId,authId,target,password,purpose}){
-  if(!["admin_bootstrap","admin_enrollment","worker_provision","worker_reissue","worker_recovery"].includes(purpose))throw Error("INVALID_PURPOSE");
+  if(!["admin_bootstrap","admin_enrollment","worker_provision","worker_reissue","worker_recovery","admin_first_login_recovery","admin_mfa_recovery"].includes(purpose))throw Error("INVALID_PURPOSE");
   const descriptor=inner.issue({operationId,authId,target,password});
   try{
    if(await journal.issue({operationId,authId,target,purpose,ttlMs})!==true)throw Error();

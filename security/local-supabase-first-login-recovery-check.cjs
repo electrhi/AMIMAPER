@@ -66,6 +66,14 @@ async function checkFirstLoginRecovery({api,anonKey,service,client,sql,expect,op
  assert((await probe.storage.from("excels").download("old.xlsx")).error);
  // Only explicit owner confirmation rearms the gate; this does NOT grant
  // business access or allow any previously created session to change it.
+ if(isAdmin){
+  denied(finish,"42501");
+  assert.equal(state(),op);
+  assert.deepEqual(expect(await probe.rpc("amimaper_auth_profile")),[]);
+  const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:op,authId,target,password:temporary,purpose:"admin_first_login_recovery"});
+  assert.equal(delivered,temporary);
+  console.log("PASS retained-factor admin recovery cannot rearm without current durable disclosure");
+ }
  assert.equal(sql(setup+"SELECT "+finish+";"),"t");assert.equal(state(),"rearmed");
  denied(finish,"55000");
  assert.equal(expect(await probe.rpc("amimaper_login_gate")),"unavailable");

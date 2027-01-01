@@ -52,6 +52,12 @@ async function checkLostMfa({api,anonKey,service,admin,worker,client,sql,expect,
  assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
  assert((await client.storage.from("excels").download("old.xlsx")).error);
  deny(finish(replacement.id,false),"42501");
+ deny(finish(replacement.id),"42501");
+ assert.equal(state(),"enrollment");
+ assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
+ const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:op,authId,target,password:temp,purpose:"admin_mfa_recovery"});
+ assert.equal(delivered,temp);
+ console.log("PASS lost-factor admin recovery requires durable disclosure even with verified replacement OTP and owner review");
  assert.equal(sql(setup+"SELECT "+finish(replacement.id)+";"),"t");assert.equal(state(),"rearmed");
  deny(finish(replacement.id),"55000");
  assert.equal(expect(await client.rpc("amimaper_login_gate")),"unavailable");

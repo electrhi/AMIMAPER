@@ -5,7 +5,7 @@ DO $$ BEGIN
 END $$;
 CREATE TABLE amimaper_private.credential_handoff_journal(
  operation_id uuid PRIMARY KEY, auth_user_id uuid NOT NULL,target_id text NOT NULL,
- purpose text NOT NULL CHECK(purpose IN ('admin_bootstrap','admin_enrollment','worker_provision','worker_reissue','worker_recovery')),
+ purpose text NOT NULL CHECK(purpose IN ('admin_bootstrap','admin_enrollment','worker_provision','worker_reissue','worker_recovery','admin_first_login_recovery','admin_mfa_recovery')),
  state text NOT NULL DEFAULT 'issued' CHECK(state IN ('issued','consumed','cancelled','expired')),
  issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),expires_at timestamptz NOT NULL,
  issued_by name NOT NULL DEFAULT current_user,ended_at timestamptz,ended_by name,
@@ -192,7 +192,7 @@ FOR EACH ROW EXECUTE FUNCTION amimaper_private.check_admin_handoff_before_link()
 -- Worker issuance links before delivery, but may not begin the mandatory
 -- password change until the exact current delivery has been consumed.
 ALTER TABLE amimaper_private.first_login_jobs ADD COLUMN handoff_operation uuid,
- ADD COLUMN handoff_purpose text CHECK(handoff_purpose IN ('worker_provision','worker_reissue','worker_recovery')),
+ ADD COLUMN handoff_purpose text CHECK(handoff_purpose IN ('worker_provision','worker_reissue','worker_recovery','admin_first_login_recovery','admin_mfa_recovery')),
  ADD CHECK((handoff_operation IS NULL)=(handoff_purpose IS NULL));
 
 CREATE FUNCTION amimaper_private.track_worker_handoff_version() RETURNS trigger
@@ -205,6 +205,22 @@ BEGIN
    NEW.handoff_operation:=v_marker::uuid;NEW.handoff_purpose:='worker_provision';
   END IF;
   RETURN NEW;
+ END IF;
+ -- Admin recovery requires the exact new durable disclosure before the
+ -- owner can rearm the gate. Previously consumed issuance cannot substitute.
+ IF OLD.operation_id IS NOT NULL AND NEW.operation_id IS NULL AND NEW.completed_at IS NULL AND NEW.reissued_at IS DISTINCT FROM OLD.reissued_at THEN
+  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=OLD.operation_id AND r.auth_user_id=OLD.auth_user_id AND r.target_id=OLD.target_id AND r.worker_type='관리자' AND r.finished_at IS NULL) THEN
+   NEW.handoff_purpose:='admin_first_login_recovery';
+  ELSIF EXISTS(SELECT 1 FROM amimaper_private.admin_mfa_recovery_jobs r WHERE r.operation_id=OLD.operation_id AND r.target_auth_id=OLD.auth_user_id AND r.target_id=OLD.target_id AND r.state='enrollment') THEN
+   NEW.handoff_purpose:='admin_mfa_recovery';
+  END IF;
+  IF NEW.handoff_purpose IN ('admin_first_login_recovery','admin_mfa_recovery') THEN
+   IF NOT EXISTS(SELECT 1 FROM amimaper_private.credential_handoff_journal h
+    WHERE h.operation_id=OLD.operation_id AND h.auth_user_id=OLD.auth_user_id AND h.target_id=OLD.target_id AND h.purpose=NEW.handoff_purpose AND h.state='consumed')
+   THEN RAISE EXCEPTION 'Audited administrator recovery delivery required' USING ERRCODE='42501'; END IF;
+   NEW.handoff_operation:=OLD.operation_id;
+   RETURN NEW;
+  END IF;
  END IF;
  IF OLD.handoff_operation IS NULL THEN RETURN NEW; END IF;
  -- Rotation/recovery confirmation atomically replaces the delivery version.
@@ -285,4 +301,59 @@ BEGIN
  RETURN FOUND;
 END $body$;
 REVOKE ALL ON FUNCTION amimaper_private.record_worker_handoff(uuid,uuid,text,text,integer),amimaper_private.consume_worker_handoff(uuid,uuid,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+
+-- Administrator recovery delivery is owner-only and uses the same approval
+-- and target checks as the existing recovery workflow. No new public RPC.
+CREATE FUNCTION amimaper_private.admin_recovery_handoff_identity(p_operation uuid,p_auth uuid,p_target text,p_purpose text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.first_login_jobs; r amimaper_private.first_login_recoveries; m amimaper_private.admin_mfa_recovery_jobs;
+BEGIN
+ PERFORM amimaper_private.provision_acl();
+ PERFORM pg_advisory_xact_lock(671032,2);
+ IF p_purpose='admin_mfa_recovery' THEN
+  m:=amimaper_private.admin_mfa_recovery_guard(p_operation);
+  IF m.state IS DISTINCT FROM 'enrollment' OR m.target_auth_id IS DISTINCT FROM p_auth OR m.target_id IS DISTINCT FROM p_target THEN RETURN false; END IF;
+ END IF;
+ PERFORM 1 FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth AND u.id=p_target AND u.worker_type='관리자' FOR SHARE OF u,l;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth FOR SHARE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM p_target OR j.completed_at IS NOT NULL OR j.operation_id IS DISTINCT FROM p_operation THEN RETURN false; END IF;
+ IF p_purpose='admin_first_login_recovery' THEN
+  SELECT * INTO r FROM amimaper_private.first_login_recoveries WHERE operation_id=p_operation AND auth_user_id=p_auth AND target_id=p_target AND worker_type='관리자' AND finished_at IS NULL FOR SHARE;
+  IF NOT FOUND THEN RETURN false; END IF;
+  PERFORM amimaper_private.assert_admin_first_login_recovery(p_auth,p_target,r.previous_operation,p_operation);
+  PERFORM 1 FROM auth.users WHERE id=p_auth AND raw_app_meta_data->>'amimaper_first_login_recovery'=p_operation::text FOR SHARE;
+  RETURN FOUND;
+ ELSIF p_purpose='admin_mfa_recovery' THEN
+  PERFORM 1 FROM auth.users WHERE id=p_auth AND raw_app_meta_data->>'amimaper_admin_mfa_recovery'=p_operation::text FOR SHARE;
+  RETURN FOUND;
+ END IF;
+ RETURN false;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.admin_recovery_handoff_identity(uuid,uuid,text,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE FUNCTION amimaper_private.record_admin_recovery_handoff(p_operation uuid,p_auth uuid,p_target text,p_purpose text,p_ttl_ms integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ IF p_operation IS NULL OR p_auth IS NULL OR p_target IS NULL OR p_ttl_ms IS NULL OR p_ttl_ms NOT BETWEEN 1 AND 600000 THEN RAISE EXCEPTION 'Invalid handoff' USING ERRCODE='22023'; END IF;
+ IF amimaper_private.admin_recovery_handoff_identity(p_operation,p_auth,p_target,p_purpose) IS DISTINCT FROM true THEN RAISE EXCEPTION 'Handoff identity unavailable' USING ERRCODE='42501'; END IF;
+ INSERT INTO amimaper_private.credential_handoff_journal(operation_id,auth_user_id,target_id,purpose,expires_at)
+ VALUES(p_operation,p_auth,p_target,p_purpose,clock_timestamp()+p_ttl_ms*interval '1 millisecond');
+ RETURN true;
+END $body$;
+CREATE FUNCTION amimaper_private.consume_admin_recovery_handoff(p_operation uuid,p_auth uuid,p_target text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.credential_handoff_journal;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=p_operation;
+ IF NOT FOUND OR j.state<>'issued' OR j.auth_user_id IS DISTINCT FROM p_auth OR j.target_id IS DISTINCT FROM p_target OR j.expires_at<=clock_timestamp()
+ THEN RETURN false; END IF;
+ IF amimaper_private.admin_recovery_handoff_identity(p_operation,p_auth,p_target,j.purpose) IS DISTINCT FROM true THEN RETURN false; END IF;
+ UPDATE amimaper_private.credential_handoff_journal SET state='consumed',ended_at=clock_timestamp(),ended_by=current_user
+ WHERE operation_id=p_operation AND state='issued' AND expires_at>clock_timestamp();
+ RETURN FOUND;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.record_admin_recovery_handoff(uuid,uuid,text,text,integer),amimaper_private.consume_admin_recovery_handoff(uuid,uuid,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 ROLLBACK;
