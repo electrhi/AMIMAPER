@@ -104,6 +104,8 @@ async function main(){
  await require("./local-supabase-auth-provision-check.cjs").checkProvision({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,worker,sql,expect,options});
  phase="actual additional administrator enrollment";
  await require("./local-supabase-additional-admin-check.cjs").checkAdditionalAdmin({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,worker,sql,expect,options,totp});
+ phase="actual real browser Auth and first-login HTTP";
+ await require("./local-supabase-real-browser-check.cjs").checkRealBrowser({api:api.origin,anonKey:cfg.ANON_KEY,service,admin,sql,expect,options,totp});
  phase="actual scoped Storage staging";
  const {stageAdminWorkbook,readAdminUploadProgress}=await import("../src/admin-upload-preview.js");
  assert((await admin.storage.from("excels").upload("forbidden.xlsx",bytes,{upsert:false,contentType:mime})).error);
