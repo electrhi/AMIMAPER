@@ -68,6 +68,9 @@ async function checkAdminContinuity({api,anonKey,service,sql,expect,options,totp
   sql("DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_auth_id="+q(regularId)+" OR approver_auth_id="+q(standbyId||regularId)+"; DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id="+q(standbyTarget)+"; DELETE FROM public.users WHERE id="+q(standbyTarget)+";");
   if(standbyId)expect(await service.auth.admin.deleteUser(standbyId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"1");
+  assert.equal(sql("SELECT count(*) FROM public.users WHERE id="+q(standbyTarget)+";"),"0");
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_admin_enrollment WHERE target_id="+q(standbyTarget)+";"),"0");
+  if(standbyId)assert.equal(sql("SELECT count(*) FROM auth.users WHERE id="+q(standbyId)+";"),"0");
  }
 }
 module.exports={checkAdminContinuity};

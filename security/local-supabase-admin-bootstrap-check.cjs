@@ -45,7 +45,17 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   denyReservation(second,randomUUID());
   console.log("PASS actual one-time owner-reserved first administrator bootstrap, MFA-gated link, duplicate denial and credential isolation");
   await require("./local-supabase-admin-continuity-check.cjs").checkAdminContinuity({api,anonKey,service,sql,expect,options,totp,regular:client,regularId:authId,regularTarget:target,regularPassword,regularFactor:factor,standbyTarget:second});
+  // The continuity fixture has deleted its synthetic standby identity.
+  // A missing target is a distinct authorization denial, not a duplicate.
+  assert.equal(sql("SELECT count(*) FROM public.users WHERE id="+q(second)+";"),"0");
+  sql("SET amimaper.reviewed_cutover='approved-isolated-test'; DO $fixture$ BEGIN PERFORM amimaper_private.reserve_admin_bootstrap("+q(second)+","+q(randomUUID())+"); RAISE EXCEPTION 'Unexpected missing target reservation'; EXCEPTION WHEN insufficient_privilege THEN IF SQLERRM<>'Unsupported first administrator' THEN RAISE; END IF; END $fixture$;");
+  // Re-create an unlinked eligible synthetic target to verify the original
+  // singleton/linked-admin denial independently of the missing-row check.
+  sql("INSERT INTO public.users(id,data_file,worker_type,can_view_others,info,password) VALUES("+q(second)+",'','관리자',false,'OFF','legacy-fixture');");
   denyReservation(second,randomUUID());
+  assert.equal(jobState(),"linked");
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"1");
+  console.log("PASS post-continuity missing-target and eligible-target bootstrap denial");
  }finally{
   await client.auth.signOut({scope:"local"});
   sql("DELETE FROM public.users WHERE id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.auth_admin_bootstrap WHERE singleton;");
