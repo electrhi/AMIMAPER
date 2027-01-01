@@ -524,6 +524,64 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
    assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
    console.log("PASS reusable webhook HTTP server, real service REST existence and Storage adapter, auth and deletion preservation");
+   // Real scheduler exhaustion and explicit owner recovery, without source
+   // rewrite or historical event replay. Two scenarios: failed download and
+   // successful publication whose acknowledgement was lost.
+   for(const role of ["anon","authenticated","authenticator","service_role"]){
+    assert.equal(sql("SELECT has_function_privilege('"+role+"','amimaper_private.recover_storage_webhook(text,bigint,uuid)','EXECUTE') OR has_table_privilege('"+role+"','amimaper_private.storage_webhook_recoveries','SELECT');"),"f");
+   }
+   const retryNow=()=>sql("UPDATE amimaper_private.storage_webhook_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE data_file='webhook-fixture.xlsx';");
+   const recover=(revision,op)=>Number(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.recover_storage_webhook("+quote(file)+","+revision+"::bigint,"+quote(op)+"::uuid);"));
+   const rejectRecover=(revision,op)=>sql("SET amimaper.reviewed_cutover='approved-isolated-test'; DO $fixture$ BEGIN PERFORM amimaper_private.recover_storage_webhook("+quote(file)+","+revision+"::bigint,"+quote(op)+"::uuid); RAISE EXCEPTION 'Unexpected recovery'; EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END $fixture$;");
+   const {randomUUID}=require("node:crypto");
+   expect(await bucket.upload(file,second,{contentType:mime,upsert:false}));
+   const failedRevision=outbox().revision,failedGeneration=generation(),op=randomUUID();
+   rejectRecover(failedRevision,op); // pending is not recoverable
+   downloadFault=503;
+   for(let attempt=1;attempt<=3;attempt++){
+    if(attempt>1)retryNow();
+    assert.equal(adapterTick(),1);assert.equal(outbox().attempts,attempt);
+    await result(outbox().request,503);assert.equal(adapterTick(),0);
+    assert.equal(outbox().state,attempt===3?"exhausted":"pending");
+   }
+   assert.equal(adapterTick(),0);assert.deepEqual(inventory(),[]);
+   const exhausted=outbox();
+   assert.equal((await post(secret,wake(String(failedRevision)))).status,204);
+   assert.deepEqual(outbox(),exhausted);assert.equal(generation(),failedGeneration);
+   rejectRecover(failedRevision-1,randomUUID());
+   assert.equal(recover(failedRevision,op),failedRevision+1);
+   assert.equal(generation(),failedGeneration+1);assert.equal(outbox().attempts,0);assert.equal(outbox().state,"pending");
+   assert.equal((await post(secret,wake(String(failedRevision)))).status,204);
+   assert.deepEqual(inventory(),[]);
+   rejectRecover(failedRevision,op);
+   downloadFault=0;
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"done");
+   assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+   assert((await download(file)).equals(second));assert.equal(snapshotExisting(),baseline);
+   console.log("PASS real HTTP three-attempt exhaustion, owner recovery, obsolete replay denial and current source preservation");
+   // All three HTTP deliveries succeed but responses are lost before the
+   // scheduler reads them. Simulate loss by deleting only synthetic responses
+   // from the disposable pg_net response table and expiring the deadlines.
+   expect(await bucket.update(file,third,{contentType:mime,upsert:false}));
+   const lostRev=outbox().revision,lostGen=generation(),lostRows=[{meter_id:"01003",lat:36.3,lng:127.3,no_coord:false}];
+   for(let attempt=1;attempt<=3;attempt++){
+    if(attempt>1)retryNow();
+    assert.equal(adapterTick(),1);const sent=outbox();assert.equal(sent.attempts,attempt);
+    await result(sent.request,204);assert.deepEqual(inventory(),lostRows);
+    sql("DELETE FROM net._http_response WHERE id="+sent.request+"; UPDATE amimaper_private.storage_webhook_outbox SET response_deadline=clock_timestamp()-interval '1 second' WHERE data_file='webhook-fixture.xlsx';");
+    assert.equal(adapterTick(),0);assert.equal(outbox().state,attempt===3?"exhausted":"pending");
+   }
+   assert.equal(recover(lostRev,randomUUID()),lostRev+1);
+   assert.equal(generation(),lostGen+1);assert.deepEqual(inventory(),lostRows,"Recovery must retain already-published valid inventory");
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.equal(outbox().state,"done");assert.deepEqual(inventory(),lostRows);
+   assert.equal(sql("SELECT count(*) FROM amimaper_private.storage_webhook_recoveries WHERE data_file='webhook-fixture.xlsx';"),"2");
+   assert((await download(file)).equals(third));assert.equal(snapshotExisting(),baseline);
+   console.log("PASS real lost acknowledgements, exhausted recovery preserves published inventory and source bytes");
+   expect(await bucket.remove([file]));
+   assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+   assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);
    // Measure the complete worker path with real HTTP, Storage, two snapshots
    // and atomic SQL publication. Synthetic rows only, not production data.
    const n=10000,largeRows=[["계기번호","주소","lat","lng"]],largeCache={};

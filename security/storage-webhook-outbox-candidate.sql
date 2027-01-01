@@ -80,4 +80,48 @@ BEGIN
  RETURN sent;
 END $tick$;
 REVOKE ALL ON FUNCTION amimaper_private.storage_webhook_tick(text,text) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Explicit operator recovery of one exhausted revision. No public RPC, no
+-- automatic resurrection of rejected/authentication failures. Preserve valid
+-- inventory if publication succeeded but its HTTP response was lost.
+CREATE TABLE amimaper_private.storage_webhook_recoveries(
+ operation_id uuid PRIMARY KEY, data_file text NOT NULL,
+ previous_revision bigint NOT NULL, new_revision bigint NOT NULL,
+ previous_generation bigint NOT NULL, new_generation bigint NOT NULL,
+ requested_by name NOT NULL, requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ UNIQUE(data_file,previous_revision)
+);
+ALTER TABLE amimaper_private.storage_webhook_recoveries ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.storage_webhook_recoveries FROM PUBLIC,anon,authenticated,service_role;
+CREATE FUNCTION amimaper_private.recover_storage_webhook(p_file text,p_expected_revision bigint,p_operation uuid)
+RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $recover$
+DECLARE j amimaper_private.storage_webhook_outbox; old_g bigint; new_g bigint; new_r bigint;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ IF p_file IS NULL OR octet_length(p_file)>220 OR strpos(p_file,chr(92))>0 OR p_file ~ '[[:cntrl:]/]'
+ OR p_file !~* '^[^/]+[.]xlsx$' OR p_file ~* '^geoCache_' OR p_expected_revision IS NULL OR p_expected_revision<1 OR p_operation IS NULL
+ THEN RAISE EXCEPTION 'Invalid recovery request' USING ERRCODE='22023'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM storage.buckets WHERE id='excels' AND public=false)
+ OR NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='storage.objects'::regclass AND tgname='amimaper_storage_inventory_changed' AND tgenabled='O')
+ OR NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='storage.objects'::regclass AND tgname='amimaper_storage_webhook_enqueue' AND tgenabled='O')
+ THEN RAISE EXCEPTION 'Storage recovery prerequisites missing' USING ERRCODE='55000'; END IF;
+ -- Same lock order as the Storage mutation: inventory lock, then outbox.
+ -- Do not lock storage.objects, or acquire inventory locks from the tick.
+ PERFORM pg_advisory_xact_lock(hashtextextended(p_file,0));
+ SELECT * INTO j FROM amimaper_private.storage_webhook_outbox WHERE data_file=p_file FOR UPDATE;
+ IF NOT FOUND OR j.revision IS DISTINCT FROM p_expected_revision OR j.state<>'exhausted' OR j.attempts<>3
+ THEN RAISE EXCEPTION 'Recovery no longer available' USING ERRCODE='55000'; END IF;
+ SELECT generation INTO old_g FROM amimaper_private.inventory_generation WHERE data_file=p_file;
+ IF old_g IS NULL OR old_g<1 THEN RAISE EXCEPTION 'Missing inventory generation' USING ERRCODE='55000'; END IF;
+ -- Advance the fence without deleting rows: a successfully published
+ -- inventory may exist even when all response acknowledgements were lost.
+ UPDATE amimaper_private.inventory_generation SET generation=generation+1 WHERE data_file=p_file RETURNING generation INTO new_g;
+ UPDATE amimaper_private.storage_webhook_outbox SET revision=revision+1,state='pending',attempts=0,
+  request_id=NULL,response_deadline=NULL,next_attempt_at=clock_timestamp(),changed_at=clock_timestamp()
+ WHERE data_file=p_file RETURNING revision INTO new_r;
+ INSERT INTO amimaper_private.storage_webhook_recoveries(operation_id,data_file,previous_revision,new_revision,previous_generation,new_generation,requested_by)
+ VALUES(p_operation,p_file,j.revision,new_r,old_g,new_g,current_user);
+ RETURN new_r;
+END $recover$;
+REVOKE ALL ON FUNCTION amimaper_private.recover_storage_webhook(text,bigint,uuid) FROM PUBLIC,anon,authenticated,service_role;
 ROLLBACK;

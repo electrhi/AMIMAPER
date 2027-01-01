@@ -68,3 +68,51 @@ DO $assert$ BEGIN
 END $assert$;
 UPDATE storage.buckets SET public=false WHERE id='excels';
 \echo PASS actual PostgreSQL webhook resolver syntax, revision validation, terminal and stale no-op, service ACL and private bucket requirement
+
+-- Operator recovery is deliberately unavailable to every API role.
+DO $recover$
+DECLARE role_name text; g bigint; new_r bigint; op uuid:='f1430000-0000-4000-8000-000000000001';
+BEGIN
+ FOREACH role_name IN ARRAY ARRAY['anon','authenticated','authenticator','service_role'] LOOP
+  IF has_function_privilege(role_name,'amimaper_private.recover_storage_webhook(text,bigint,uuid)','EXECUTE')
+  OR has_table_privilege(role_name,'amimaper_private.storage_webhook_recoveries','SELECT')
+  THEN RAISE EXCEPTION 'Unexpected recovery privilege'; END IF;
+ END LOOP;
+ PERFORM set_config('amimaper.reviewed_cutover','approved-isolated-test',true);
+ FOREACH role_name IN ARRAY ARRAY['pending','inflight','done','rejected'] LOOP
+  UPDATE amimaper_private.storage_webhook_outbox SET state=role_name,attempts=3 WHERE data_file='fence-fixture.xlsx';
+  BEGIN
+   PERFORM amimaper_private.recover_storage_webhook('fence-fixture.xlsx',2,op);
+   RAISE EXCEPTION 'Non-exhausted recovery accepted';
+  EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+ END LOOP;
+ UPDATE amimaper_private.storage_webhook_outbox SET state='exhausted',attempts=3 WHERE data_file='fence-fixture.xlsx';
+ SELECT generation INTO g FROM amimaper_private.inventory_generation WHERE data_file='fence-fixture.xlsx';
+ PERFORM public.amimaper_publish_generation('fence-fixture.xlsx',g,'[{"meter_id":"009","address":"fixture","no_coord":false,"lat":36,"lng":127}]');
+ BEGIN
+  PERFORM amimaper_private.recover_storage_webhook('fence-fixture.xlsx',1,op);
+  RAISE EXCEPTION 'Old recovery accepted';
+ EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END;
+ new_r:=amimaper_private.recover_storage_webhook('fence-fixture.xlsx',2,op);
+ IF new_r<>3 OR NOT EXISTS(SELECT 1 FROM amimaper_private.storage_webhook_outbox WHERE data_file='fence-fixture.xlsx' AND revision=3 AND state='pending' AND attempts=0 AND request_id IS NULL AND response_deadline IS NULL)
+ OR NOT EXISTS(SELECT 1 FROM amimaper_private.storage_webhook_recoveries WHERE operation_id=op AND previous_revision=2 AND new_revision=3 AND previous_generation=g AND new_generation=g+1)
+ OR NOT EXISTS(SELECT 1 FROM amimaper_private.meter_inventory WHERE data_file='fence-fixture.xlsx' AND meter_id='009')
+ OR public.amimaper_webhook_generation('fence-fixture.xlsx','2') IS NOT NULL
+ OR public.amimaper_webhook_generation('fence-fixture.xlsx','3') IS DISTINCT FROM (g+1)::text
+ THEN RAISE EXCEPTION 'Recovery state mismatch'; END IF;
+ BEGIN
+  PERFORM public.amimaper_publish_generation('fence-fixture.xlsx',g,'[{"meter_id":"010","address":"stale","no_coord":false,"lat":36,"lng":127}]');
+  RAISE EXCEPTION 'Old generation published';
+ EXCEPTION WHEN insufficient_privilege THEN NULL; END;
+ -- A reused operation ID must roll back both fences atomically.
+ UPDATE amimaper_private.storage_webhook_outbox SET state='exhausted',attempts=3 WHERE data_file='fence-fixture.xlsx';
+ BEGIN
+  PERFORM amimaper_private.recover_storage_webhook('fence-fixture.xlsx',3,op);
+  RAISE EXCEPTION 'Duplicate recovery accepted';
+ EXCEPTION WHEN unique_violation THEN NULL; END;
+ IF NOT EXISTS(SELECT 1 FROM amimaper_private.storage_webhook_outbox WHERE data_file='fence-fixture.xlsx' AND revision=3 AND state='exhausted' AND attempts=3)
+ OR (SELECT generation FROM amimaper_private.inventory_generation WHERE data_file='fence-fixture.xlsx') IS DISTINCT FROM g+1
+ OR (SELECT count(*) FROM amimaper_private.storage_webhook_recoveries WHERE data_file='fence-fixture.xlsx')<>1
+ THEN RAISE EXCEPTION 'Duplicate recovery changed state'; END IF;
+END $recover$;
+\echo PASS PostgreSQL owner-only exhausted recovery, atomic new fences, duplicate rollback and inventory preservation
