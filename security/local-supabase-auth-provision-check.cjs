@@ -6,7 +6,7 @@ const {provisionLocalWorker}=require("./auth-provision-local-candidate.cjs");
 const {createCredentialHandoff,provisionLocalWorkerForHandoff}=require("./credential-handoff-local.cjs");
 async function checkProvision({api,anonKey,service,admin,worker,sql,expect,options}){
  const {legacyIdPreviewEmail,signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
- const ids=["fixture-provision-ok","fixture-provision-fail","fixture-provision-collision","fixture-provision-rename","fixture-provision-unknown","fixture-provision-password-fail"];
+ const ids=["fixture-provision-ok","fixture-provision-fail","fixture-provision-collision","fixture-provision-rename","fixture-provision-unknown","fixture-provision-password-fail","fixture-provision-unclaimed"];
  const q=v=>"'"+String(v).replace(/'/g,"''")+"'";
  const names=ids.map(q).join(",");
  const baseline=sql("SELECT count(*) FROM amimaper_private.auth_links;");
@@ -41,6 +41,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   await assert.rejects(provision(ids[0]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
   assert((await signInWithLegacyIdPreview(client,ids[0],"legacy-fixture-only")).error);
   await client.auth.signOut({scope:"local"});
+  await require("./local-supabase-unclaimed-reissue-check.cjs").checkUnclaimedReissue({api,anonKey,service,admin,sql,expect,options,target:ids[6]});
   const pending=await provision(ids[5]);
   expect(await signInWithLegacyIdPreview(client,ids[5],pending.password));
   const {changeInitialPassword}=require("./auth-first-login-local-candidate.cjs");
@@ -84,7 +85,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
  }finally{
   handoff.close();
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+");");
+  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_reissues WHERE target_id IN ("+names+");");
   for(const id of ids){
    const alias=await legacyIdPreviewEmail(id);
    const authId=sql("SELECT id FROM auth.users WHERE email="+q(alias)+";");

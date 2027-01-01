@@ -102,6 +102,7 @@ BEGIN
  IF a.worker_type='관리자' AND j.reissued_at IS NOT NULL AND (SELECT count(*) FROM auth.mfa_factors WHERE user_id=v_auth AND status='verified')<>1 THEN RAISE EXCEPTION 'Retained MFA factor required' USING ERRCODE='42501'; END IF;
  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=p_operation OR r.previous_operation=p_operation)
  OR EXISTS(SELECT 1 FROM amimaper_private.admin_mfa_recovery_jobs r WHERE r.operation_id=p_operation OR r.previous_operation=p_operation)
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=p_operation)
  THEN RAISE EXCEPTION 'Retired operation' USING ERRCODE='55000'; END IF;
  UPDATE amimaper_private.first_login_jobs SET operation_id=p_operation,started_at=clock_timestamp() WHERE auth_user_id=v_auth;
  RETURN v_auth;
@@ -119,7 +120,8 @@ BEGIN
  UPDATE amimaper_private.first_login_jobs SET completed_at=clock_timestamp()
  WHERE auth_user_id=p_auth_user AND operation_id=p_operation AND completed_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=p_operation)
- AND NOT EXISTS(SELECT 1 FROM amimaper_private.admin_mfa_recovery_jobs r WHERE r.operation_id=p_operation);
+ AND NOT EXISTS(SELECT 1 FROM amimaper_private.admin_mfa_recovery_jobs r WHERE r.operation_id=p_operation)
+ AND NOT EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=p_operation);
  IF NOT FOUND THEN RAISE EXCEPTION 'First login unavailable' USING ERRCODE='55000'; END IF;
  RETURN true;
 END $$;
@@ -144,6 +146,7 @@ BEGIN
  SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
  IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.operation_id IS DISTINCT FROM p_previous OR j.completed_at IS NOT NULL OR j.started_at IS NULL
  OR EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE (r.auth_user_id=p_auth_user AND r.finished_at IS NULL) OR r.operation_id IN (p_previous,p_recovery) OR r.previous_operation=p_recovery)
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id IN (p_previous,p_recovery) OR (r.auth_user_id=p_auth_user AND r.finished_at IS NULL))
  OR EXISTS(SELECT 1 FROM amimaper_private.password_reset_jobs r WHERE r.target_auth_id=p_auth_user AND r.completed_at IS NULL)
  THEN RAISE EXCEPTION 'Recovery unavailable' USING ERRCODE='55000'; END IF;
  INSERT INTO amimaper_private.first_login_recoveries(operation_id,previous_operation,auth_user_id,target_id,worker_type,requested_by)
@@ -247,6 +250,7 @@ BEGIN
  SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
  IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.operation_id IS DISTINCT FROM p_previous OR j.completed_at IS NOT NULL OR j.started_at IS NULL
  OR EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE (r.auth_user_id=p_auth_user AND r.finished_at IS NULL) OR r.operation_id IN (p_previous,p_recovery) OR r.previous_operation=p_recovery)
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id IN (p_previous,p_recovery) OR (r.auth_user_id=p_auth_user AND r.finished_at IS NULL))
  OR EXISTS(SELECT 1 FROM amimaper_private.password_reset_jobs r WHERE r.target_auth_id=p_auth_user AND r.completed_at IS NULL)
  THEN RAISE EXCEPTION 'Recovery unavailable' USING ERRCODE='55000'; END IF;
  PERFORM amimaper_private.assert_admin_first_login_recovery(p_auth_user,a.id,p_previous,p_recovery);
@@ -397,4 +401,75 @@ BEGIN
  RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION amimaper_private.reserve_admin_mfa_recovery(uuid,boolean),amimaper_private.prepare_admin_mfa_enrollment(uuid),amimaper_private.finish_admin_mfa_recovery(uuid,uuid,boolean) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+
+-- Unclaimed/expired delivery is not an Auth password expiry. This distinct
+-- owner-only protocol rotates a still-pending, not-started worker credential.
+CREATE TABLE amimaper_private.first_login_reissues(
+ operation_id uuid PRIMARY KEY,auth_user_id uuid NOT NULL,target_id text NOT NULL,
+ worker_type text NOT NULL,previous_version timestamptz NOT NULL,
+ requested_by name NOT NULL,started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ finished_at timestamptz,new_version timestamptz,
+ UNIQUE(auth_user_id,previous_version)
+);
+ALTER TABLE amimaper_private.first_login_reissues ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.first_login_reissues FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE UNIQUE INDEX first_login_reissue_pending ON amimaper_private.first_login_reissues(auth_user_id) WHERE finished_at IS NULL;
+
+CREATE FUNCTION amimaper_private.reserve_unclaimed_first_login_reissue(p_auth_user uuid,p_expected_version timestamptz,p_operation uuid,p_reviewed boolean)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $reissue$
+DECLARE a public.users;j amimaper_private.first_login_jobs;
+BEGIN
+ -- Attestation requires independent identity check, retirement of old handoff,
+ -- and drain of prior/concurrent external Auth writers. Not identity proof.
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' OR p_reviewed IS DISTINCT FROM true
+ THEN RAISE EXCEPTION 'Reviewed credential reissue required' USING ERRCODE='42501'; END IF;
+ PERFORM amimaper_private.provision_acl();
+ IF p_auth_user IS NULL OR p_expected_version IS NULL OR p_operation IS NULL THEN RAISE EXCEPTION 'Invalid reissue' USING ERRCODE='22023'; END IF;
+ SELECT u.* INTO a FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth_user FOR UPDATE OF u,l;
+ IF NOT FOUND OR a.worker_type IS NULL OR a.worker_type NOT IN ('계기작업자','모뎀작업자','개통') OR (a.worker_type='개통' AND a.can_view_others IS TRUE)
+ THEN RAISE EXCEPTION 'Worker reissue only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.completed_at IS NOT NULL OR j.operation_id IS NOT NULL OR j.started_at IS NOT NULL
+ OR coalesce(j.reissued_at,j.issued_at) IS DISTINCT FROM p_expected_version
+ OR NOT EXISTS(SELECT 1 FROM amimaper_private.auth_provision_jobs p WHERE p.auth_user_id=p_auth_user AND p.target_id=a.id AND p.state='linked')
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE (r.auth_user_id=p_auth_user AND r.finished_at IS NULL) OR r.operation_id=p_operation OR r.previous_operation=p_operation)
+ OR EXISTS(SELECT 1 FROM amimaper_private.admin_mfa_recovery_jobs r WHERE r.operation_id=p_operation OR r.previous_operation=p_operation)
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=p_operation OR (r.auth_user_id=p_auth_user AND r.finished_at IS NULL))
+ OR EXISTS(SELECT 1 FROM amimaper_private.password_reset_jobs r WHERE r.target_auth_id=p_auth_user AND r.completed_at IS NULL)
+ THEN RAISE EXCEPTION 'Reissue unavailable' USING ERRCODE='55000'; END IF;
+ INSERT INTO amimaper_private.first_login_reissues(operation_id,auth_user_id,target_id,worker_type,previous_version,requested_by)
+ VALUES(p_operation,p_auth_user,a.id,a.worker_type,p_expected_version,current_user);
+ UPDATE amimaper_private.first_login_jobs SET operation_id=p_operation,started_at=clock_timestamp() WHERE auth_user_id=p_auth_user;
+ RETURN true;
+END $reissue$;
+CREATE FUNCTION amimaper_private.finish_unclaimed_first_login_reissue(p_auth_user uuid,p_operation uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $reissue$
+DECLARE a public.users;j amimaper_private.first_login_jobs;r amimaper_private.first_login_reissues;v_now timestamptz;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test'
+ THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ PERFORM amimaper_private.provision_acl();
+ SELECT u.* INTO a FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth_user FOR UPDATE OF u,l;
+ IF NOT FOUND OR a.worker_type IS NULL OR a.worker_type NOT IN ('계기작업자','모뎀작업자','개통') OR (a.worker_type='개통' AND a.can_view_others IS TRUE)
+ THEN RAISE EXCEPTION 'Worker reissue only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.completed_at IS NOT NULL OR j.operation_id IS DISTINCT FROM p_operation
+ THEN RAISE EXCEPTION 'Reissue unavailable' USING ERRCODE='55000'; END IF;
+ SELECT * INTO r FROM amimaper_private.first_login_reissues WHERE operation_id=p_operation AND auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR r.finished_at IS NOT NULL OR r.target_id IS DISTINCT FROM a.id OR r.worker_type IS DISTINCT FROM a.worker_type
+ OR r.previous_version IS DISTINCT FROM coalesce(j.reissued_at,j.issued_at)
+ THEN RAISE EXCEPTION 'Reissue identity changed' USING ERRCODE='42501'; END IF;
+ -- Trusted server uses supported Auth Admin API to rotate password and
+ -- app_metadata marker together. The marker is not proof against misuse
+ -- by a compromised service key; the owner must verify the API outcome.
+ PERFORM 1 FROM auth.users WHERE id=p_auth_user AND raw_app_meta_data->>'amimaper_unclaimed_first_login_reissue'=p_operation::text FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Credential rotation not confirmed' USING ERRCODE='55000'; END IF;
+ v_now:=clock_timestamp();
+ UPDATE amimaper_private.first_login_jobs SET operation_id=NULL,started_at=NULL,reissued_at=v_now WHERE auth_user_id=p_auth_user;
+ UPDATE amimaper_private.first_login_reissues SET finished_at=v_now,new_version=v_now WHERE operation_id=p_operation;
+ RETURN true;
+END $reissue$;
+REVOKE ALL ON FUNCTION amimaper_private.reserve_unclaimed_first_login_reissue(uuid,timestamptz,uuid,boolean),amimaper_private.finish_unclaimed_first_login_reissue(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 ROLLBACK;
