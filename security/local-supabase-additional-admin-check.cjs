@@ -40,7 +40,13 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   assert.equal(expect(await client.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
   assert.equal((await confirm(client,randomUUID())).error?.code,"42501");
   assert.equal(expect(await confirm(client,op)),true);assert.equal(state(op),"linked");
-  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target:ids[0],initialPassword:password,totp,factor});
+  const previous=randomUUID(),oldPassword="New-"+randomBytes(20).toString("hex")+"!a9";
+  const {changeInitialPassword}=require("./auth-first-login-local-candidate.cjs");
+  await assert.rejects(changeInitialPassword({api,caller:client,service:{auth:service.auth,rpc:async()=>({error:{code:"fixture-failure"}})}},{password:oldPassword,operationId:previous}),/FIRST_LOGIN_PENDING_REVIEW/);
+  expect(await signInWithLegacyIdPreview(client,ids[0],oldPassword));
+  if(Date.now()%30000>27000)await new Promise(r=>setTimeout(r,31000-Date.now()%30000));
+  expect(await client.auth.mfa.challengeAndVerify({factorId:factor.id,code:totp(factor.totp.secret)}));
+  await require("./local-supabase-first-login-recovery-check.cjs").checkFirstLoginRecovery({api,anonKey,service,client,sql,expect,options,target:ids[0],authId,previous,oldPassword,admin,worker,totp,factor});
   assert.equal(expect(await client.rpc("amimaper_auth_profile"))[0].id,ids[0]);
   assert.equal((await confirm(client,op)).error?.code,"42501");
   assert((await client.from("users").select("password")).error);
@@ -52,10 +58,17 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   assert.equal(state(recycled),"invalidated");
   assert.equal((await confirm(client,recycled)).error?.code,"42501");
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE legacy_user_id IN ("+ids.map(q).join(",")+");"),"1");
+  // Removing the only verified factor must not grant password-only access.
+  const staleToken=expect(await client.auth.getSession()).session.access_token;
+  expect(await client.auth.mfa.unenroll({factorId:factor.id}));
+  const stale=createClient(api,anonKey,{...options,global:{headers:{Authorization:"Bearer "+staleToken}}});
+  const p=await stale.rpc("amimaper_auth_profile");assert(p.error||p.data.length===0);
+  assert((await stale.storage.from("excels").download("old.xlsx")).error);
+  console.log("PASS actual removed administrator TOTP denies retained token business access");
   console.log("PASS actual additional administrator owner reservation, existing administrator MFA approval, target MFA confirmation, expired and recycled reservation denial");
  }finally{
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+");");
+  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_first_login_recovery_approvals WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+ids.map(q).join(",")+");");
   if(authId)expect(await service.auth.admin.deleteUser(authId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),baseline);
  }
