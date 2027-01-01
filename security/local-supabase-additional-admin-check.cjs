@@ -31,7 +31,8 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   assert.equal((await confirm(admin,op)).error?.code,"42501");
   const created=expect(await service.auth.admin.createUser({email:alias,password,email_confirm:true,app_metadata:{amimaper_admin_enrollment_operation:op}}));
   authId=created.user.id;
-  expect(await signInWithLegacyIdPreview(client,ids[0],password));
+  const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:op,authId,target:ids[0],password,purpose:"admin_enrollment"});
+  expect(await signInWithLegacyIdPreview(client,ids[0],delivered));
   assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
   assert.equal((await confirm(client,op)).error?.code,"42501");
   const factor=expect(await client.auth.mfa.enroll({factorType:"totp",friendlyName:"additional-fixture"}));
@@ -69,7 +70,7 @@ async function checkAdditionalAdmin({api,anonKey,service,admin,worker,sql,expect
   console.log("PASS actual additional administrator owner reservation, existing administrator MFA approval, target MFA confirmation, expired and recycled reservation denial");
  }finally{
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_first_login_recovery_approvals WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_id IN ("+ids.map(q).join(",")+");");
+  sql("DELETE FROM public.users WHERE id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_first_login_recovery_approvals WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_id IN ("+ids.map(q).join(",")+"); DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id IN ("+ids.map(q).join(",")+");");
   if(authId)expect(await service.auth.admin.deleteUser(authId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),baseline);
  }

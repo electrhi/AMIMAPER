@@ -1,0 +1,37 @@
+// Synthetic SQL owner adapter. SQL receives only non-secret metadata.
+const assert=require("node:assert/strict");
+const {randomUUID}=require("node:crypto");
+const {createAuditedAdminHandoff}=require("./credential-handoff-audited-local.cjs");
+async function auditedAdminDelivery({api,sql,operationId,authId,target,password,purpose}){
+ const q=v=>"'"+String(v).replace(/'/g,"''")+"'",setup="SET amimaper.reviewed_cutover='approved-isolated-test'; ";
+ const journal={
+  issue:async a=>sql(setup+"SELECT amimaper_private.record_admin_handoff("+[a.operationId,a.authId,a.target,a.purpose].map(q).join(",")+","+a.ttlMs+");")==="t",
+  consume:async a=>sql(setup+"SELECT amimaper_private.consume_admin_handoff("+[a.operationId,a.authId,a.target].map(q).join(",")+");")==="t",
+  retire:async a=>sql(setup+"SELECT amimaper_private.retire_admin_handoff("+q(a.operationId)+");")==="t"
+ };
+ const h=createAuditedAdminHandoff({api,journal});
+ try{
+  for(const role of ["anon","authenticated","service_role","authenticator"]){
+   assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','SELECT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','INSERT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','UPDATE');"),"f");
+   for(const sig of ["record_admin_handoff(uuid,uuid,text,text,integer)","consume_admin_handoff(uuid,uuid,text)","retire_admin_handoff(uuid)","admin_handoff_identity(uuid,uuid,text,text)"])
+    assert.equal(sql("SELECT has_function_privilege("+q(role)+",'amimaper_private."+sig+"','EXECUTE');"),"f");
+  }
+  const descriptor=await h.issue({operationId,authId,target,password,purpose});
+  assert(!("password" in descriptor));
+  await assert.rejects(h.claim({...descriptor,recipientVerified:false}),/HANDOFF_UNAVAILABLE/);
+  await assert.rejects(h.claim({...descriptor,target:"wrong-fixture",recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  assert.equal(await journal.consume({operationId,authId:randomUUID(),target}),false);
+  const results=await Promise.allSettled(Array.from({length:16},()=>h.claim({...descriptor,recipientVerified:true})));
+  assert.equal(results.filter(x=>x.status==="fulfilled").length,1);
+  const delivered=results.find(x=>x.status==="fulfilled").value;
+  assert.equal(delivered,password);
+  assert.equal(await journal.consume({operationId,authId,target}),false);
+  assert.equal(await journal.retire({operationId}),false);
+  const row=JSON.parse(sql("SELECT row_to_json(j) FROM amimaper_private.credential_handoff_journal j WHERE operation_id="+q(operationId)+";"));
+  assert.equal(row.state,"consumed");assert(row.ended_at&&row.ended_by);assert.equal(row.purpose,purpose);
+  assert(!JSON.stringify(row).includes(password));assert(!JSON.stringify(row).includes(descriptor.claimCode));
+  console.log("PASS durable "+purpose+" credential handoff, 16 simultaneous claims, private audit and replay denial");
+  return delivered;
+ }finally{h.close();}
+}
+module.exports={auditedAdminDelivery};
