@@ -3,7 +3,7 @@ const assert=require("node:assert/strict");
 const {randomUUID,randomBytes}=require("node:crypto");
 const {createClient}=require("@supabase/supabase-js");
 const {changeInitialPassword}=require("./auth-first-login-local-candidate.cjs");
-async function completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword,workbook=false,totp,factor}){
+async function completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword,workbook=false,totp,factor,passwordForFixture}){
  const {signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
  const session=expect(await client.auth.getSession()).session;
  const authId=session.user.id;
@@ -17,7 +17,7 @@ async function completeFirstLogin({api,anonKey,service,client,sql,expect,options
  }
  assert((await client.rpc("amimaper_finish_first_login_change",{p_operation:randomUUID(),p_auth_user:authId})).error);
  await assert.rejects(changeInitialPassword({api,caller:client,service},{password:initialPassword,operationId:randomUUID()}),/INVALID_NEW_PASSWORD/);
- const password="New-"+randomBytes(20).toString("hex")+"!a9",op=randomUUID();
+ const password=passwordForFixture??("New-"+randomBytes(20).toString("hex")+"!a9"),op=randomUUID();
  const oldToken=session.access_token;
  const http=require("./auth-first-login-http-local.cjs").createFirstLoginServer({api,anonKey,service});
  await new Promise((resolve,reject)=>{http.once("error",reject);http.listen(0,"127.0.0.1",resolve);});

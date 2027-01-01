@@ -36,13 +36,16 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:randomUUID()})).error?.code,"42501");
   assert.equal(expect(await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})),true);
   assert.equal(jobState(),"linked");
-  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword:password,totp,factor});
+  const regularPassword="New-"+randomBytes(20).toString("hex")+"!a9";
+  await require("./local-supabase-first-login-check.cjs").completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword:password,totp,factor,passwordForFixture:regularPassword});
   const p=expect(await client.rpc("amimaper_auth_profile"));
   assert.equal(p.length,1);assert.equal(p[0].id,target);assert.equal(p[0].worker_type,"관리자");
   assert((await client.from("users").select("password")).error);
   assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})).error?.code,"42501");
   denyReservation(second,randomUUID());
   console.log("PASS actual one-time owner-reserved first administrator bootstrap, MFA-gated link, duplicate denial and credential isolation");
+  await require("./local-supabase-admin-continuity-check.cjs").checkAdminContinuity({api,anonKey,service,sql,expect,options,totp,regular:client,regularId:authId,regularTarget:target,regularPassword,regularFactor:factor,standbyTarget:second});
+  denyReservation(second,randomUUID());
  }finally{
   await client.auth.signOut({scope:"local"});
   sql("DELETE FROM public.users WHERE id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.auth_admin_bootstrap WHERE singleton;");

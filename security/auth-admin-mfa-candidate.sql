@@ -41,4 +41,22 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.amimaper_login_gate() FROM PUBLIC,anon,authenticated,service_role,authenticator;
 GRANT EXECUTE ON FUNCTION public.amimaper_login_gate() TO authenticated;
+
+-- Owner-only aggregate diagnostic. A registered factor is NOT proof that
+-- its custodian can access it. No IDs, emails, secrets or session tokens.
+CREATE FUNCTION amimaper_private.admin_recovery_readiness()
+RETURNS TABLE(linked_admins bigint,onboarded_admins bigint,configured_for_approval bigint,blocked_initial_or_reset bigint)
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $readiness$
+ WITH admins AS (
+  SELECT l.auth_user_id,
+   EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=l.auth_user_id AND j.target_id=u.id AND j.completed_at IS NOT NULL) AS onboarded,
+   EXISTS(SELECT 1 FROM auth.mfa_factors f WHERE f.user_id=l.auth_user_id AND f.status='verified' AND f.factor_type='totp') AS totp,
+   EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=l.auth_user_id AND j.completed_at IS NULL)
+   OR EXISTS(SELECT 1 FROM amimaper_private.password_reset_jobs j WHERE j.target_auth_id=l.auth_user_id AND j.completed_at IS NULL) AS blocked
+  FROM amimaper_private.auth_links l JOIN public.users u ON u.id=l.legacy_user_id
+  WHERE u.worker_type='관리자'
+ )
+ SELECT count(*),count(*) FILTER(WHERE onboarded),count(*) FILTER(WHERE onboarded AND totp AND NOT blocked),count(*) FILTER(WHERE blocked) FROM admins
+$readiness$;
+REVOKE ALL ON FUNCTION amimaper_private.admin_recovery_readiness() FROM PUBLIC,anon,authenticated,service_role,authenticator;
 ROLLBACK;

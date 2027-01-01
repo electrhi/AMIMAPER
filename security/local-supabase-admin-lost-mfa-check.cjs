@@ -21,7 +21,7 @@ async function checkLostMfa({api,anonKey,service,admin,worker,client,sql,expect,
   assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.admin_mfa_recovery_jobs','SELECT');"),"f");
  }
  deny(reserve(),"42501");
- for(const c of [worker,client,service])assert.equal((await approve(c)).error?.code,"42501");
+ for(const c of [worker,client,service].filter(Boolean))assert.equal((await approve(c)).error?.code,"42501");
  const expired=randomUUID();assert.equal(expect(await approve(admin,expired)),true);
  sql("UPDATE amimaper_private.admin_mfa_recovery_jobs SET expires_at=clock_timestamp()-interval '1 second' WHERE operation_id="+q(expired)+";");
  deny(reserve(expired),"42501");
