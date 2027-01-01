@@ -1,0 +1,68 @@
+// Actual disposable Auth worker credential reissue. No hosted access,
+// no general-purpose recovery endpoint, no credential logging.
+const assert=require("node:assert/strict");
+const {randomUUID,randomBytes}=require("node:crypto");
+const {createClient}=require("@supabase/supabase-js");
+const {completeFirstLogin}=require("./local-supabase-first-login-check.cjs");
+async function checkFirstLoginRecovery({api,anonKey,service,client,sql,expect,options,target,authId,previous,oldPassword}){
+ assert.equal(process.env.AMIMAPER_ISOLATED_STACK_TEST,"true");
+ assert.equal(api,"http://127.0.0.1:54321");
+ const {signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
+ const q=v=>"'"+String(v).replace(/'/g,"''")+"'";
+ const setup="SET amimaper.reviewed_cutover='approved-isolated-test'; ";
+ const op=randomUUID(),args=[authId,previous,op].map(q).join(",");
+ const reserve="amimaper_private.reserve_first_login_recovery("+args+",true)";
+ const finish="amimaper_private.finish_first_login_recovery("+q(authId)+","+q(op)+")";
+ const denied=(expr,code)=>sql(setup+"DO $fixture$ BEGIN PERFORM "+expr+"; RAISE EXCEPTION 'Unexpected recovery success'; EXCEPTION WHEN SQLSTATE '"+code+"' THEN NULL; END $fixture$;");
+ const state=()=>sql("SELECT CASE WHEN completed_at IS NOT NULL THEN 'complete' WHEN operation_id IS NULL THEN 'rearmed' ELSE operation_id::text END FROM amimaper_private.first_login_jobs WHERE auth_user_id="+q(authId)+";");
+ for(const role of ["anon","authenticated","service_role","authenticator"]){
+  for(const sig of ["reserve_first_login_recovery(uuid,uuid,uuid,boolean)","finish_first_login_recovery(uuid,uuid)"])
+   assert.equal(sql("SELECT has_function_privilege("+q(role)+",'amimaper_private."+sig+"','EXECUTE');"),"f");
+  assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.first_login_recoveries','SELECT');"),"f");
+ }
+ const staleToken=expect(await client.auth.getSession()).session.access_token;
+ const stale=createClient(api,anonKey,{...options,global:{headers:{Authorization:"Bearer "+staleToken}}});
+ assert.equal(expect(await client.rpc("amimaper_login_gate")),"review_required");
+ denied("amimaper_private.reserve_first_login_recovery("+args+",false)","42501");
+ denied("amimaper_private.reserve_first_login_recovery("+[authId,randomUUID(),op].map(q).join(",")+",true)","55000");
+ assert.equal(state(),previous);
+ // Even a normal reset must not start on a pending first-login account.
+ sql("DO $fixture$ BEGIN INSERT INTO amimaper_private.password_reset_jobs(operation_id,actor_auth_id,actor_id,target_auth_id,target_id) VALUES(gen_random_uuid(),gen_random_uuid(),'fixture-actor',"+q(authId)+","+q(target)+"); RAISE EXCEPTION 'Unexpected reset'; EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END $fixture$;");
+ assert.equal(sql(setup+"SELECT "+reserve+";"),"t");
+ assert.equal(state(),op);
+ denied(reserve,"55000");denied(finish,"55000");
+ for(const attempt of [previous,op]){
+  const d=await service.rpc("amimaper_finish_first_login_change",{p_operation:attempt,p_auth_user:authId});
+  assert.equal(d.error?.code,"55000");
+ }
+ assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
+ // Trusted fixture operator performs the actual reissue only after the
+ // preceding injected request has fully returned; never a blind replay.
+ const temporary=randomBytes(24).toString("hex");
+ const existing=expect(await service.auth.admin.getUserById(authId)).user;
+ const updated=expect(await service.auth.admin.updateUserById(authId,{password:temporary,app_metadata:{...existing.app_metadata,amimaper_first_login_recovery:op}})).user;
+ assert.equal(updated.id,authId);assert.equal(updated.app_metadata.amimaper_first_login_recovery,op);
+ const probe=createClient(api,anonKey,options);
+ assert((await signInWithLegacyIdPreview(probe,target,oldPassword)).error);
+ expect(await signInWithLegacyIdPreview(probe,target,temporary));
+ assert.equal(expect(await probe.rpc("amimaper_login_gate")),"review_required");
+ assert.deepEqual(expect(await probe.rpc("amimaper_auth_profile")),[]);
+ assert((await probe.storage.from("excels").download("old.xlsx")).error);
+ // Only explicit owner confirmation rearms the gate; this does NOT grant
+ // business access or allow any previously created session to change it.
+ assert.equal(sql(setup+"SELECT "+finish+";"),"t");assert.equal(state(),"rearmed");
+ denied(finish,"55000");
+ assert.equal(expect(await probe.rpc("amimaper_login_gate")),"unavailable");
+ assert((await probe.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error);
+ const oldGate=await stale.rpc("amimaper_login_gate");assert(oldGate.error||oldGate.data==="unavailable");
+ assert((await stale.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error);
+ await probe.auth.signOut({scope:"local"});
+ expect(await signInWithLegacyIdPreview(client,target,temporary));
+ assert.equal(expect(await client.rpc("amimaper_login_gate")),"password_change_required");
+ for(const retired of [previous,op])assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:retired})).error?.code,"55000");
+ await completeFirstLogin({api,anonKey,service,client,sql,expect,options,target,initialPassword:temporary,workbook:true});
+ assert.equal(state(),"complete");
+ assert.equal(sql("SELECT count(*) FROM amimaper_private.first_login_recoveries WHERE operation_id="+q(op)+" AND previous_operation="+q(previous)+" AND finished_at IS NOT NULL;"),"1");
+ console.log("PASS real worker first-login owner reissue, competing reset denial, stale operation/session denial, fresh password change and private data recovery");
+}
+module.exports={checkFirstLoginRecovery};

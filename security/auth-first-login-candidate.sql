@@ -10,10 +10,32 @@ END $$;
 CREATE TABLE amimaper_private.first_login_jobs(
  auth_user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
  target_id text NOT NULL, issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- operation_id uuid UNIQUE, started_at timestamptz, completed_at timestamptz
+ operation_id uuid UNIQUE, started_at timestamptz, completed_at timestamptz, reissued_at timestamptz
 );
 ALTER TABLE amimaper_private.first_login_jobs ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON amimaper_private.first_login_jobs FROM PUBLIC,anon,authenticated,service_role,authenticator;
+-- A failed cross-system password update remains pending until explicit
+-- owner recovery. No passwords, hashes or tokens in the audit record.
+CREATE TABLE amimaper_private.first_login_recoveries(
+ operation_id uuid PRIMARY KEY, previous_operation uuid NOT NULL UNIQUE,
+ auth_user_id uuid NOT NULL, target_id text NOT NULL, worker_type text NOT NULL,
+ requested_by name NOT NULL, started_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ finished_at timestamptz
+);
+ALTER TABLE amimaper_private.first_login_recoveries ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.first_login_recoveries FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE UNIQUE INDEX first_login_one_recovery ON amimaper_private.first_login_recoveries(auth_user_id) WHERE finished_at IS NULL;
+-- Ordinary reset must not race the initial-password workflow.
+CREATE FUNCTION amimaper_private.deny_reset_during_first_login() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs WHERE auth_user_id=NEW.target_auth_id AND completed_at IS NULL)
+ THEN RAISE EXCEPTION 'Initial credential change pending' USING ERRCODE='55000'; END IF;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION amimaper_private.deny_reset_during_first_login() FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE TRIGGER amimaper_deny_reset_during_first_login BEFORE INSERT ON amimaper_private.password_reset_jobs
+FOR EACH ROW EXECUTE FUNCTION amimaper_private.deny_reset_during_first_login();
 CREATE FUNCTION amimaper_private.require_first_login_change() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 BEGIN
@@ -60,6 +82,10 @@ BEGIN
  OR (a.worker_type='개통' AND a.can_view_others IS TRUE) THEN RAISE EXCEPTION 'First login denied' USING ERRCODE='42501'; END IF;
  SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=v_auth FOR UPDATE;
  IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.operation_id IS NOT NULL OR j.completed_at IS NOT NULL THEN RAISE EXCEPTION 'First login unavailable' USING ERRCODE='55000'; END IF;
+ IF j.reissued_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM auth.sessions s WHERE s.id=v_sid AND s.user_id=v_auth AND s.created_at>j.reissued_at)
+ THEN RAISE EXCEPTION 'Fresh session required' USING ERRCODE='42501'; END IF;
+ IF EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=p_operation OR r.previous_operation=p_operation)
+ THEN RAISE EXCEPTION 'Retired operation' USING ERRCODE='55000'; END IF;
  UPDATE amimaper_private.first_login_jobs SET operation_id=p_operation,started_at=clock_timestamp() WHERE auth_user_id=v_auth;
  RETURN v_auth;
 END $$;
@@ -74,11 +100,64 @@ BEGIN
  WHERE u.id=j.target_id AND l.auth_user_id=p_auth_user FOR SHARE OF u,l;
  IF NOT FOUND THEN RAISE EXCEPTION 'Identity changed' USING ERRCODE='42501'; END IF;
  UPDATE amimaper_private.first_login_jobs SET completed_at=clock_timestamp()
- WHERE auth_user_id=p_auth_user AND operation_id=p_operation AND completed_at IS NULL;
+ WHERE auth_user_id=p_auth_user AND operation_id=p_operation AND completed_at IS NULL
+ AND NOT EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=p_operation);
  IF NOT FOUND THEN RAISE EXCEPTION 'First login unavailable' USING ERRCODE='55000'; END IF;
  RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION public.amimaper_begin_first_login_change(uuid),public.amimaper_finish_first_login_change(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 GRANT EXECUTE ON FUNCTION public.amimaper_begin_first_login_change(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.amimaper_finish_first_login_change(uuid,uuid) TO service_role;
+-- Owner-only worker recovery. The caller must have independently confirmed
+-- the worker identity, stopped/drained all previous password-update requests
+-- and prevented concurrent out-of-band Auth writes. This flag is an operator
+-- attestation, not a technical proof of quiescence.
+CREATE FUNCTION amimaper_private.reserve_first_login_recovery(p_auth_user uuid,p_previous uuid,p_recovery uuid,p_drained boolean)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE a public.users; j amimaper_private.first_login_jobs;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' OR p_drained IS DISTINCT FROM true THEN RAISE EXCEPTION 'Reviewed drained recovery required' USING ERRCODE='42501'; END IF;
+ PERFORM amimaper_private.provision_acl();
+ IF p_auth_user IS NULL OR p_previous IS NULL OR p_recovery IS NULL OR p_previous=p_recovery THEN RAISE EXCEPTION 'Invalid recovery' USING ERRCODE='22023'; END IF;
+ SELECT u.* INTO a FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth_user FOR UPDATE OF u,l;
+ IF NOT FOUND OR a.worker_type IS NULL OR a.worker_type NOT IN ('계기작업자','모뎀작업자','개통') OR (a.worker_type='개통' AND a.can_view_others IS TRUE)
+ THEN RAISE EXCEPTION 'Worker recovery only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.operation_id IS DISTINCT FROM p_previous OR j.completed_at IS NOT NULL OR j.started_at IS NULL
+ OR EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE (r.auth_user_id=p_auth_user AND r.finished_at IS NULL) OR r.operation_id IN (p_previous,p_recovery) OR r.previous_operation=p_recovery)
+ OR EXISTS(SELECT 1 FROM amimaper_private.password_reset_jobs r WHERE r.target_auth_id=p_auth_user AND r.completed_at IS NULL)
+ THEN RAISE EXCEPTION 'Recovery unavailable' USING ERRCODE='55000'; END IF;
+ INSERT INTO amimaper_private.first_login_recoveries(operation_id,previous_operation,auth_user_id,target_id,worker_type,requested_by)
+ VALUES(p_recovery,p_previous,p_auth_user,a.id,a.worker_type,current_user);
+ UPDATE amimaper_private.first_login_jobs SET operation_id=p_recovery,started_at=clock_timestamp() WHERE auth_user_id=p_auth_user;
+ RETURN true;
+END $$;
+CREATE FUNCTION amimaper_private.finish_first_login_recovery(p_auth_user uuid,p_recovery uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE a public.users; r amimaper_private.first_login_recoveries; j amimaper_private.first_login_jobs;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ PERFORM amimaper_private.provision_acl();
+ SELECT u.* INTO a FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth_user FOR UPDATE OF u,l;
+ IF NOT FOUND OR a.worker_type IS NULL OR a.worker_type NOT IN ('계기작업자','모뎀작업자','개통') OR (a.worker_type='개통' AND a.can_view_others IS TRUE)
+ THEN RAISE EXCEPTION 'Worker recovery only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM a.id OR j.operation_id IS DISTINCT FROM p_recovery OR j.completed_at IS NOT NULL
+ THEN RAISE EXCEPTION 'Recovery unavailable' USING ERRCODE='55000'; END IF;
+ SELECT * INTO r FROM amimaper_private.first_login_recoveries WHERE operation_id=p_recovery AND auth_user_id=p_auth_user FOR UPDATE;
+ IF NOT FOUND OR r.finished_at IS NOT NULL OR r.target_id IS DISTINCT FROM a.id OR r.worker_type IS DISTINCT FROM a.worker_type
+ THEN RAISE EXCEPTION 'Recovery identity changed' USING ERRCODE='42501'; END IF;
+ -- Trusted Auth Admin API must update the fresh temporary password and
+ -- server-controlled marker together; no direct auth.users credential writes.
+ PERFORM 1 FROM auth.users WHERE id=p_auth_user AND raw_app_meta_data->>'amimaper_first_login_recovery'=p_recovery::text FOR SHARE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Credential reissue not confirmed' USING ERRCODE='55000'; END IF;
+ UPDATE amimaper_private.first_login_jobs SET operation_id=NULL,started_at=NULL,reissued_at=clock_timestamp() WHERE auth_user_id=p_auth_user;
+ UPDATE amimaper_private.first_login_recoveries SET finished_at=clock_timestamp() WHERE operation_id=p_recovery;
+ -- Still NOT completed: the new temporary password must be changed via
+ -- the original first-login flow, in a fresh session.
+ RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION amimaper_private.reserve_first_login_recovery(uuid,uuid,uuid,boolean),amimaper_private.finish_first_login_recovery(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 ROLLBACK;

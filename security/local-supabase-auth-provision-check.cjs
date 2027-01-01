@@ -42,8 +42,9 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   assert((await client.storage.from("excels").download("old.xlsx")).error);
   await assert.rejects(changeInitialPassword({api,caller:client,service},{password:newPassword+"x",operationId:randomUUID()}),/FIRST_LOGIN_RESERVATION_NOT_CONFIRMED/);
   assert.equal(sql("SELECT count(*) FROM amimaper_private.first_login_jobs WHERE operation_id="+q(badOp)+" AND completed_at IS NULL;"),"1");
-  await client.auth.signOut({scope:"local"});
   console.log("PASS first-login uncertain completion remains blocked after new password login");
+  await require("./local-supabase-first-login-recovery-check.cjs").checkFirstLoginRecovery({api,anonKey,service,client,sql,expect,options,target:ids[5],authId:pending.authId,previous:badOp,oldPassword:newPassword});
+  await client.auth.signOut({scope:"local"});
   const failed=randomUUID();let created;
   const failService={auth:{admin:{createUser:async args=>{const r=await service.auth.admin.createUser(args);created=r.data?.user;return r;}}},rpc:async()=>({error:{code:"fixture-failure"}})};
   await assert.rejects(provision(ids[1],failed,failService),/PROVISION_PENDING_REVIEW/);
@@ -71,7 +72,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   console.log("PASS real MFA worker provisioning, duplicate and existing alias denial, uncertain creation pending review and recycled identity denial");
  }finally{
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+");");
+  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+");");
   for(const id of ids){
    const alias=await legacyIdPreviewEmail(id);
    const authId=sql("SELECT id FROM auth.users WHERE email="+q(alias)+";");
