@@ -4,6 +4,7 @@ const XLSX = require("xlsx");
 (async()=>{
  const secure=process.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW==="true";
  const legacyIdMode=process.env.VITE_AMIMAPER_LEGACY_ID_PREVIEW==="true";
+ const loginGateMode=process.env.VITE_AMIMAPER_LOGIN_GATE_PREVIEW==="true";
  const browser=await chromium.launch({headless:true});
  try{
   const context=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true,serviceWorkers:"block"});
@@ -68,7 +69,12 @@ const XLSX = require("xlsx");
     }
     if(u.pathname==="/auth/v1/logout"){logout++;adminAal="aal1";return reply(200,{});}
     if(u.pathname.startsWith("/rest/v1/")||u.pathname.startsWith("/storage/v1/"))assert.equal(req.headers().authorization,"Bearer "+(adminAal==="aal2"?jwt2:jwt));
+    if(u.pathname==="/rest/v1/rpc/amimaper_login_gate"){
+     assert(loginGateMode);
+     return reply(200,profileMode==="unlinked"?"unavailable":profileMode==="passwordPending"?"password_change_required":profileMode==="reviewPending"?"review_required":profileMode==="adminReadOnly"&&adminAal!=="aal2"?"mfa_required":"ready");
+    }
     if(u.pathname==="/rest/v1/rpc/amimaper_auth_profile"){
+     if(loginGateMode)assert(!(profileMode==="adminReadOnly"&&adminAal!=="aal2")&&!["passwordPending","reviewPending"].includes(profileMode),"Profile before login gate");
      const {password,...p}=account;
      return reply(200,profileMode==="unlinked"?[]:[{...p,data_file:profileMode==="adminReadOnly"?"":profileMode==="reassigned"?"different.xlsx":p.data_file,worker_type:["admin","adminReadOnly"].includes(profileMode)?"관리자":p.worker_type}]);
     }
@@ -103,7 +109,7 @@ const XLSX = require("xlsx");
      managedFile=p.p_file;return reply(200,managedFile);
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_admin_locations"){
-     assert.equal(profileMode,"adminReadOnly");adminLocationReads++;
+     assert.equal(profileMode,"adminReadOnly");if(loginGateMode)assert.equal(adminAal,"aal2");adminLocationReads++;
      return reply(200,[{user_id:"fixture-location-worker",worker_type:"모뎀작업자",data_file:"fixture.xlsx",lat:36,lng:127,address:"가상",updated_at:new Date().toISOString()}]);
     }
     if(u.pathname==="/rest/v1/rpc/amimaper_marker_write"||u.pathname==="/rest/v1/rpc/amimaper_marker_delete"){
@@ -171,6 +177,24 @@ const XLSX = require("xlsx");
     await page.waitForFunction(()=>document.querySelector('input[type=password]')?.value==="");
     assert.equal(await page.locator("#map").count(),0);
     assert.equal(mapReads,0);
+   }
+   if(loginGateMode){
+    for(const [mode,heading] of [["passwordPending","최초 비밀번호 변경 필요"],["reviewPending","계정 검토 필요"]]){
+     profileMode=mode;
+     await page.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
+     await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+     await page.getByRole("button",{name:"로그인",exact:true}).click();
+     await page.getByRole("heading",{name:heading}).waitFor();
+     assert.equal(await page.locator("#map").count(),0);
+     assert.equal(mapReads,0);
+     await page.reload();
+     await page.getByRole("heading",{name:heading}).waitFor();
+     assert.equal(await page.locator("#map").count(),0);
+     const reload=page.waitForEvent("load");
+     await page.getByRole("button",{name:"로그인 취소"}).click();
+     await reload;
+     await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+    }
    }
    profileMode="linked";
   }
@@ -330,6 +354,19 @@ const XLSX = require("xlsx");
    await adminPage.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
    await adminPage.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
    await adminPage.getByRole("button",{name:"로그인",exact:true}).click();
+   if(loginGateMode){
+    await adminPage.getByRole("heading",{name:"관리자 OTP 인증"}).waitFor();
+    assert.equal(await adminPage.locator("#map").count(),0);assert.equal(adminLocationReads,0);
+    await adminPage.getByLabel("로그인 OTP 코드").fill("000000");
+    await adminPage.getByRole("button",{name:"OTP 인증 후 로그인"}).click();
+    await adminPage.getByText("OTP 인증 실패 · 다시 입력해주세요.",{exact:true}).waitFor();
+    assert.equal(await adminPage.getByLabel("로그인 OTP 코드").inputValue(),"");
+    assert.equal(await adminPage.locator("#map").count(),0);
+    await adminPage.reload();
+    await adminPage.getByRole("heading",{name:"관리자 OTP 인증"}).waitFor();
+    await adminPage.getByLabel("로그인 OTP 코드").fill("123456");
+    await adminPage.getByRole("button",{name:"OTP 인증 후 로그인"}).click();
+   }
    await adminPage.getByText("fixture-location-worker",{exact:true}).waitFor();
    assert(adminLocationReads>0);
    assert(await adminPage.getByRole("button",{name:"➕ 추가",exact:true}).isDisabled());
@@ -337,8 +374,9 @@ const XLSX = require("xlsx");
    await adminPage.getByText("fixture-managed-worker",{exact:true}).waitFor();
    await adminPage.getByText("파일 목록",{exact:true}).waitFor();
    assert(await adminPage.getByRole("button",{name:"엑셀 업로드 시작"}).isDisabled());
-   assert(await adminPage.getByRole("button",{name:"상세 편집"}).isDisabled());
    const assignment=adminPage.getByLabel("파일 배정 fixture-managed-worker");
+   if(!loginGateMode){
+   assert(await adminPage.getByRole("button",{name:"상세 편집"}).isDisabled());
    assert(await assignment.isDisabled());
    await adminPage.getByText("인증 앱의 6자리 코드를 입력하세요.",{exact:true}).waitFor({timeout:15000}).catch(async e=>{throw Error("MFA setup state: "+(await adminPage.getByRole("status").allTextContents()).join(" | ")+"; "+e.message);});
    await adminPage.getByLabel("MFA 인증 코드").fill("000000");
@@ -347,6 +385,11 @@ const XLSX = require("xlsx");
    await adminPage.getByLabel("MFA 인증 코드").fill("123456");
    await adminPage.getByRole("button",{name:"파일 배정 MFA 인증"}).click();
    await adminPage.getByText("파일 배정 인증 완료",{exact:true}).waitFor();
+   }else{
+    await adminPage.getByText("파일 배정 인증 완료",{exact:true}).waitFor();
+    assert(!(await assignment.isDisabled()));
+    console.log("PASS browser pre-map OTP denial, retry, reload and pending-account gates");
+   }
    await adminPage.locator("#admin-upload-input").setInputFiles({name:"stage-fixture.xlsx",mimeType:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",buffer:workbook});
    await adminPage.getByRole("button",{name:"엑셀 임시 업로드",exact:true}).click();
    await adminPage.getByText(/임시 업로드 완료 · 가공 및 배정 대기/).waitFor();

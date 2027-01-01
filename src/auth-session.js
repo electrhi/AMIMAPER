@@ -7,6 +7,8 @@ let client;
 export const AUTH_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_PREVIEW === "true";
 export const AUTH_MAP_PREVIEW = import.meta.env.VITE_AMIMAPER_AUTH_MAP_PREVIEW === "true";
 export const LEGACY_ID_PREVIEW = import.meta.env.VITE_AMIMAPER_LEGACY_ID_PREVIEW === "true";
+export const LOGIN_GATE_PREVIEW = import.meta.env.VITE_AMIMAPER_LOGIN_GATE_PREVIEW === "true";
+if (LOGIN_GATE_PREVIEW && (!AUTH_PREVIEW || !AUTH_MAP_PREVIEW)) throw Error("Login gate requires isolated Auth map");
 if (LEGACY_ID_PREVIEW && (!AUTH_PREVIEW || !AUTH_MAP_PREVIEW)) throw Error("Legacy ID preview requires isolated Auth map");
 if (AUTH_MAP_PREVIEW && (!AUTH_PREVIEW || import.meta.env.VITE_AMIMAPER_WORK_RPC_PREVIEW !== "true")) throw Error("Map preview requires isolated Auth and work RPC previews");
 function authClient() {

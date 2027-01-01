@@ -4,7 +4,8 @@ import ReactDOM from "react-dom/client";
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
 import AuthPreviewPanel from "./auth-preview-panel.jsx";
-import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, LEGACY_ID_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import LoginGatePreview from "./login-gate-preview.jsx";
+import { signInPreview, restorePreviewSession, subscribePreviewSession, signOutPreview, AUTH_MAP_PREVIEW, LEGACY_ID_PREVIEW, LOGIN_GATE_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
 import { createAdminAssignmentPreview } from "./admin-assignment-preview.js";
 import { stageAdminWorkbook, readAdminUploadProgress } from "./admin-upload-preview.js";
 import { verifiedWorkerMapProfile, verifiedActiveMapProfile, bindAuthenticatedPopup } from "./auth-map-profile.js";
@@ -1717,6 +1718,7 @@ function App() {
   const [previewUser, setPreviewUser] = useState(null);
   const previewBusyRef = useRef(false);
   const [previewBusy, setPreviewBusy] = useState(AUTH_MAP_PREVIEW);
+  const [loginGate,setLoginGate] = useState(null);
   const setPreviewTransition = (busy) => { previewBusyRef.current = busy; setPreviewBusy(busy); };
   const secureMapActiveRef = useRef(false);
   const secureAuthIdRef = useRef(null);
@@ -2412,6 +2414,28 @@ const fetchMetersStatusByIds = async (meterIds) => {
     setLoggedIn(true);
   };
 
+  // The optional local gate runs before any business profile or workbook read.
+  const enterPreviewAfterGate = async () => {
+    if (LOGIN_GATE_PREVIEW) {
+      const client=getWorkPreviewClient();
+      const {data,error}=await client.rpc("amimaper_login_gate");
+      if(error || !["ready","mfa_required","password_change_required","review_required"].includes(data))throw Error("Login unavailable");
+      if(data!=="ready"){setLoginGate(data);return;}
+    }
+    await enterVerifiedWorkerMap();
+    setLoginGate(null);
+  };
+  const continueLoginGate=async()=>{
+    if(previewBusyRef.current)return;
+    setPreviewTransition(true);
+    try {await enterPreviewAfterGate();}
+    catch {
+      secureMapActiveRef.current=false;invalidateExcelCache();setData([]);setCurrentUser(null);setLoginGate(null);
+      try{await signOutPreview();}catch{}
+      alert("인증 상태를 확인할 수 없습니다. 다시 로그인해주세요.");
+    } finally{setPreviewTransition(false);}
+  };
+
   /** 🔐 수동 로그인 처리 **/
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -2420,12 +2444,13 @@ const fetchMetersStatusByIds = async (meterIds) => {
       setPreviewTransition(true);
       try {
         await signInPreview(user.trim(), password);
-        if (AUTH_MAP_PREVIEW) await enterVerifiedWorkerMap();
+        if (AUTH_MAP_PREVIEW) await enterPreviewAfterGate();
         else setPreviewUser(await restorePreviewSession());
       } catch {
         secureMapActiveRef.current = false;
         if (AUTH_MAP_PREVIEW) { invalidateExcelCache(); setData([]); setCurrentUser(null); }
         setPreviewUser(null);
+        setLoginGate(null);
         try { await signOutPreview(); } catch {}
         alert("신규 인증 테스트 로그인 실패");
       }
@@ -2470,6 +2495,7 @@ const fetchMetersStatusByIds = async (meterIds) => {
     if (AUTH_MAP_PREVIEW) {
       secureMapActiveRef.current = false;
       secureAuthIdRef.current = null;
+      setLoginGate(null);
       setPreviewTransition(true);
       metersFetchSeqRef.current++;
       customMarkersFetchSeqRef.current++;
@@ -2577,8 +2603,8 @@ const fetchMetersStatusByIds = async (meterIds) => {
           secureRestoreAttemptedRef.current = true;
           if (previewBusyRef.current) return;
           setPreviewTransition(true);
-          try { if (await restorePreviewSession()) await enterVerifiedWorkerMap(); }
-          catch { secureMapActiveRef.current=false; invalidateExcelCache(); setData([]); setCurrentUser(null); try { await signOutPreview(); } catch {} }
+          try { if (await restorePreviewSession()) await enterPreviewAfterGate(); }
+          catch { secureMapActiveRef.current=false; invalidateExcelCache(); setData([]); setCurrentUser(null); setLoginGate(null); try { await signOutPreview(); } catch {} }
           finally { setPreviewTransition(false); }
         } else {
           try { setPreviewUser(await restorePreviewSession()); }
@@ -5034,7 +5060,7 @@ useEffect(() => {
             </div>
           </div>
 
-          <form onSubmit={handleLogin}>
+          {LOGIN_GATE_PREVIEW && loginGate ? <LoginGatePreview key={loginGate} state={loginGate} client={getWorkPreviewClient()} busy={previewBusy} onContinue={continueLoginGate} onCancel={handleLogout}/> : <form onSubmit={handleLogin}>
             <div style={{ marginBottom: "10px" }}>
               <label
                 style={{
@@ -5117,7 +5143,7 @@ useEffect(() => {
             >
               로그인
             </button>
-          </form>
+          </form>}
         </div>
       </div>
     );
