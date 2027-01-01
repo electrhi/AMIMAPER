@@ -22,10 +22,8 @@ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $
 DECLARE current_revision bigint; current_state text; current_generation bigint; requested bigint;
 BEGIN
  IF p_file IS NULL OR octet_length(p_file)>220 OR strpos(p_file,chr(92))>0 OR p_file ~ '[[:cntrl:]/]'
- OR p_file !~* '^[^/]+[.]xlsx?
- OR p_file ~* '^geoCache_'
- OR p_revision IS NULL OR p_revision !~ '^[1-9][0-9]{0,18}
-
+ OR p_file !~* '^[^/]+[.]xlsx?$' OR p_file ~* '^geoCache_'
+ OR p_revision IS NULL OR p_revision !~ '^[1-9][0-9]{0,18}$'
  THEN RAISE EXCEPTION 'Invalid webhook version' USING ERRCODE='22023'; END IF;
  requested:=p_revision::bigint;
  IF NOT EXISTS(SELECT 1 FROM storage.buckets WHERE id='excels' AND public=false)

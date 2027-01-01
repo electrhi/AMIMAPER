@@ -173,6 +173,12 @@ jobs:
           test "$(tail -n 1 security/admin-upload-dispatch-candidate.sql)" = 'ROLLBACK;'
           { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/admin-upload-dispatch-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
           psql -X -v ON_ERROR_STOP=1 -f security/postgres-admin-upload-dispatch-assert.sql
+          psql -X -v ON_ERROR_STOP=1 -c "CREATE ROLE authenticator; CREATE TABLE storage.buckets(id text PRIMARY KEY,public boolean NOT NULL); INSERT INTO storage.buckets VALUES ('excels',false);"
+          test "$(tail -n 1 security/storage-webhook-outbox-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-webhook-outbox-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          test "$(tail -n 1 security/storage-webhook-existence-candidate.sql)" = 'ROLLBACK;'
+          { echo "SET amimaper.reviewed_cutover = 'approved-isolated-test';"; sed '$s/^ROLLBACK;$/COMMIT;/' security/storage-webhook-existence-candidate.sql; } | psql -X -v ON_ERROR_STOP=1
+          psql -X -v ON_ERROR_STOP=1 -f security/postgres-webhook-fence-assert.sql
   local-supabase-upload:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
