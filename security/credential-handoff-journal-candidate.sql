@@ -15,11 +15,12 @@ ALTER TABLE amimaper_private.credential_handoff_journal ENABLE ROW LEVEL SECURIT
 REVOKE ALL ON amimaper_private.credential_handoff_journal FROM PUBLIC,anon,authenticated,service_role,authenticator;
 -- Check the exact reserved identity and approved operation, not merely a
 -- caller-supplied role. Bootstrap is an intentional unlinked initial account.
-CREATE FUNCTION amimaper_private.admin_handoff_identity(p_operation uuid,p_auth uuid,p_target text,p_purpose text)
+CREATE FUNCTION amimaper_private.admin_handoff_reserved_identity(p_operation uuid,p_auth uuid,p_target text,p_purpose text)
 RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
 DECLARE v_alias text;
 BEGIN
  PERFORM amimaper_private.provision_acl();
+ PERFORM pg_advisory_xact_lock(671032,1);
  PERFORM 1 FROM public.users WHERE id=p_target AND worker_type='관리자' AND lower(coalesce(btrim(data_file),'')) IN ('','empty') FOR SHARE;
  IF NOT FOUND OR EXISTS(SELECT 1 FROM amimaper_private.auth_links WHERE legacy_user_id=p_target OR auth_user_id=p_auth) THEN RETURN false; END IF;
  IF p_purpose='admin_bootstrap' THEN
@@ -41,6 +42,77 @@ BEGIN
  END IF;
  RETURN false;
 END $body$;
+
+-- One reviewed rotation of an unconsumed initial administrator delivery.
+-- Original reservation and original journal row are never reset or reused.
+CREATE TABLE amimaper_private.admin_handoff_reissues(
+ operation_id uuid PRIMARY KEY,original_operation uuid NOT NULL UNIQUE,
+ auth_user_id uuid NOT NULL,target_id text NOT NULL,
+ purpose text NOT NULL CHECK(purpose IN ('admin_bootstrap','admin_enrollment')),
+ state text NOT NULL DEFAULT 'rotating' CHECK(state IN ('rotating','ready')),
+ requested_by name NOT NULL DEFAULT current_user,reserved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ ready_at timestamptz,
+ CHECK((state='rotating' AND ready_at IS NULL) OR (state='ready' AND ready_at IS NOT NULL))
+);
+ALTER TABLE amimaper_private.admin_handoff_reissues ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON amimaper_private.admin_handoff_reissues FROM PUBLIC,anon,authenticated,service_role,authenticator;
+REVOKE ALL ON FUNCTION amimaper_private.admin_handoff_reserved_identity(uuid,uuid,text,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+
+CREATE FUNCTION amimaper_private.admin_handoff_identity(p_operation uuid,p_auth uuid,p_target text,p_purpose text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE r amimaper_private.admin_handoff_reissues;
+BEGIN
+ PERFORM pg_advisory_xact_lock(671032,1);
+ SELECT * INTO r FROM amimaper_private.admin_handoff_reissues WHERE operation_id=p_operation;
+ IF FOUND THEN
+  IF r.state<>'ready' OR r.auth_user_id IS DISTINCT FROM p_auth OR r.target_id IS DISTINCT FROM p_target OR r.purpose IS DISTINCT FROM p_purpose
+  OR NOT EXISTS(SELECT 1 FROM auth.users WHERE id=p_auth AND raw_app_meta_data->>'amimaper_admin_handoff_reissue'=p_operation::text)
+  THEN RETURN false; END IF;
+  RETURN amimaper_private.admin_handoff_reserved_identity(r.original_operation,p_auth,p_target,p_purpose);
+ END IF;
+ IF EXISTS(SELECT 1 FROM amimaper_private.admin_handoff_reissues WHERE original_operation=p_operation) THEN RETURN false; END IF;
+ RETURN amimaper_private.admin_handoff_reserved_identity(p_operation,p_auth,p_target,p_purpose);
+END $body$;
+
+CREATE FUNCTION amimaper_private.reserve_admin_handoff_reissue(p_original uuid,p_auth uuid,p_operation uuid,p_reviewed boolean)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.credential_handoff_journal;
+BEGIN
+ -- Attestation: independently verify identity, retire old descriptor,
+ -- drain external writers; not automatic proof of recipient identity.
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' OR p_reviewed IS DISTINCT FROM true
+ THEN RAISE EXCEPTION 'Reviewed rotation required' USING ERRCODE='42501'; END IF;
+ IF p_original IS NULL OR p_auth IS NULL OR p_operation IS NULL OR p_operation=p_original THEN RAISE EXCEPTION 'Invalid rotation' USING ERRCODE='22023'; END IF;
+ PERFORM pg_advisory_xact_lock(671032,1);
+ SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=p_original;
+ IF NOT FOUND OR j.auth_user_id IS DISTINCT FROM p_auth OR NOT (j.state IN ('cancelled','expired') OR (j.state='issued' AND j.expires_at<=clock_timestamp()))
+ OR EXISTS(SELECT 1 FROM amimaper_private.admin_handoff_reissues WHERE original_operation=p_original OR operation_id IN (p_original,p_operation))
+ OR EXISTS(SELECT 1 FROM amimaper_private.credential_handoff_journal WHERE operation_id=p_operation)
+ THEN RAISE EXCEPTION 'Rotation unavailable' USING ERRCODE='55000'; END IF;
+ IF NOT amimaper_private.admin_handoff_reserved_identity(p_original,p_auth,j.target_id,j.purpose) THEN RAISE EXCEPTION 'Reservation unavailable' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=p_original FOR UPDATE;
+ IF NOT (j.state IN ('cancelled','expired') OR (j.state='issued' AND j.expires_at<=clock_timestamp())) THEN RAISE EXCEPTION 'Rotation unavailable' USING ERRCODE='55000'; END IF;
+ UPDATE amimaper_private.credential_handoff_journal SET state='expired',ended_at=clock_timestamp(),ended_by=current_user WHERE operation_id=p_original AND state='issued';
+ INSERT INTO amimaper_private.admin_handoff_reissues(operation_id,original_operation,auth_user_id,target_id,purpose)
+ VALUES(p_operation,p_original,p_auth,j.target_id,j.purpose);
+ RETURN true;
+END $body$;
+CREATE FUNCTION amimaper_private.finish_admin_handoff_reissue(p_operation uuid,p_auth uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE r amimaper_private.admin_handoff_reissues;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ PERFORM pg_advisory_xact_lock(671032,1);
+ SELECT * INTO r FROM amimaper_private.admin_handoff_reissues WHERE operation_id=p_operation AND auth_user_id=p_auth FOR UPDATE;
+ IF NOT FOUND OR r.state<>'rotating' THEN RAISE EXCEPTION 'Rotation unavailable' USING ERRCODE='55000'; END IF;
+ IF NOT amimaper_private.admin_handoff_reserved_identity(r.original_operation,p_auth,r.target_id,r.purpose) THEN RAISE EXCEPTION 'Reservation unavailable' USING ERRCODE='42501'; END IF;
+ PERFORM 1 FROM auth.users WHERE id=p_auth AND raw_app_meta_data->>'amimaper_admin_handoff_reissue'=p_operation::text FOR SHARE;
+ IF NOT FOUND OR EXISTS(SELECT 1 FROM auth.mfa_factors WHERE user_id=p_auth) THEN RAISE EXCEPTION 'Rotation or factor removal unconfirmed' USING ERRCODE='55000'; END IF;
+ UPDATE amimaper_private.admin_handoff_reissues SET state='ready',ready_at=clock_timestamp() WHERE operation_id=p_operation;
+ RETURN true;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.reserve_admin_handoff_reissue(uuid,uuid,uuid,boolean),amimaper_private.finish_admin_handoff_reissue(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+
 CREATE FUNCTION amimaper_private.record_admin_handoff(p_operation uuid,p_auth uuid,p_target text,p_purpose text,p_ttl_ms integer)
 RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
 BEGIN
@@ -74,4 +146,38 @@ BEGIN
  RETURN FOUND;
 END $body$;
 REVOKE ALL ON FUNCTION amimaper_private.admin_handoff_identity(uuid,uuid,text,text),amimaper_private.record_admin_handoff(uuid,uuid,text,text,integer),amimaper_private.consume_admin_handoff(uuid,uuid,text),amimaper_private.retire_admin_handoff(uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+
+-- Managed audited admin reservations may link only after delivery was
+-- consumed. Reissue also requires a fresh session and a newly enrolled
+-- single verified TOTP. Other existing fixture paths without a journal
+-- retain their previous behavior; deployment must consolidate issuance.
+CREATE FUNCTION amimaper_private.check_admin_handoff_before_link()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.credential_handoff_journal;r amimaper_private.admin_handoff_reissues;meta jsonb;v_op text;
+BEGIN
+ SELECT raw_app_meta_data INTO meta FROM auth.users WHERE id=NEW.auth_user_id;
+ v_op:=coalesce(meta->>'amimaper_admin_bootstrap_operation',meta->>'amimaper_admin_enrollment_operation');
+ IF v_op IS NULL THEN RETURN NEW; END IF;
+ IF v_op !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN RAISE EXCEPTION 'Invalid enrollment marker' USING ERRCODE='42501'; END IF;
+ PERFORM pg_advisory_xact_lock(671032,1);
+ SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=v_op::uuid FOR SHARE;
+ IF NOT FOUND THEN RETURN NEW; END IF;
+ IF j.auth_user_id IS DISTINCT FROM NEW.auth_user_id OR j.target_id IS DISTINCT FROM NEW.legacy_user_id THEN RAISE EXCEPTION 'Delivery identity changed' USING ERRCODE='42501'; END IF;
+ SELECT * INTO r FROM amimaper_private.admin_handoff_reissues WHERE original_operation=j.operation_id FOR SHARE;
+ IF NOT FOUND THEN
+  IF j.state<>'consumed' THEN RAISE EXCEPTION 'Delivery not confirmed' USING ERRCODE='42501'; END IF;
+  RETURN NEW;
+ END IF;
+ IF r.state<>'ready' OR meta->>'amimaper_admin_handoff_reissue' IS DISTINCT FROM r.operation_id::text
+ OR NOT EXISTS(SELECT 1 FROM amimaper_private.credential_handoff_journal x WHERE x.operation_id=r.operation_id AND x.auth_user_id=NEW.auth_user_id AND x.target_id=NEW.legacy_user_id AND x.state='consumed')
+ OR auth.uid() IS DISTINCT FROM NEW.auth_user_id OR (auth.jwt()->>'aal') IS DISTINCT FROM 'aal2'
+ OR NOT EXISTS(SELECT 1 FROM auth.sessions s WHERE s.user_id=NEW.auth_user_id AND s.id::text=auth.jwt()->>'session_id' AND s.created_at>r.ready_at)
+ OR (SELECT count(*) FROM auth.mfa_factors WHERE user_id=NEW.auth_user_id)<>1
+ OR NOT EXISTS(SELECT 1 FROM auth.mfa_factors WHERE user_id=NEW.auth_user_id AND status='verified' AND factor_type='totp' AND created_at>r.ready_at)
+ THEN RAISE EXCEPTION 'Reissued delivery and fresh MFA required' USING ERRCODE='42501'; END IF;
+ RETURN NEW;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.check_admin_handoff_before_link() FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE TRIGGER amimaper_check_admin_handoff_before_link BEFORE INSERT ON amimaper_private.auth_links
+FOR EACH ROW EXECUTE FUNCTION amimaper_private.check_admin_handoff_before_link();
 ROLLBACK;

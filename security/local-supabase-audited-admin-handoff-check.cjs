@@ -2,7 +2,7 @@
 const assert=require("node:assert/strict");
 const {randomUUID}=require("node:crypto");
 const {createAuditedAdminHandoff}=require("./credential-handoff-audited-local.cjs");
-async function auditedAdminDelivery({api,sql,operationId,authId,target,password,purpose}){
+async function auditedAdminDelivery({api,sql,operationId,authId,target,password,purpose,rotate} ){
  const q=v=>"'"+String(v).replace(/'/g,"''")+"'",setup="SET amimaper.reviewed_cutover='approved-isolated-test'; ";
  const journal={
   issue:async a=>sql(setup+"SELECT amimaper_private.record_admin_handoff("+[a.operationId,a.authId,a.target,a.purpose].map(q).join(",")+","+a.ttlMs+");")==="t",
@@ -15,6 +15,15 @@ async function auditedAdminDelivery({api,sql,operationId,authId,target,password,
    assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','SELECT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','INSERT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','UPDATE');"),"f");
    for(const sig of ["record_admin_handoff(uuid,uuid,text,text,integer)","consume_admin_handoff(uuid,uuid,text)","retire_admin_handoff(uuid)","admin_handoff_identity(uuid,uuid,text,text)"])
     assert.equal(sql("SELECT has_function_privilege("+q(role)+",'amimaper_private."+sig+"','EXECUTE');"),"f");
+  }
+  if(rotate){
+   // Issue original descriptor, deliberately cancel without disclosure.
+   const old=await h.issue({operationId,authId,target,password,purpose});
+   await rotate.beforeRetire(old);
+   assert.equal(await h.cancel(operationId),true);
+   await assert.rejects(h.claim({...old,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+   const next=await rotate.reissue({operationId,authId,target,password,purpose});
+   operationId=next.operationId;password=next.password;
   }
   const descriptor=await h.issue({operationId,authId,target,password,purpose});
   assert(!("password" in descriptor));

@@ -25,7 +25,7 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   denyReservation(second,randomUUID());
   const created=expect(await service.auth.admin.createUser({email:alias,password,email_confirm:true,app_metadata:{amimaper_admin_bootstrap_operation:operation}}));
   authId=created.user.id;
-  const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:operation,authId,target,password,purpose:"admin_bootstrap"});
+  const delivered=await require("./local-supabase-admin-handoff-reissue-check.cjs").checkAdminHandoffReissue({api,anonKey,service,sql,expect,options,totp,operationId:operation,authId,target,password,purpose:"admin_bootstrap",confirm:(c,op)=>c.rpc("amimaper_confirm_admin_bootstrap",{p_operation:op})});
   expect(await signInWithLegacyIdPreview(client,target,delivered));
   assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
   assert.equal((await client.rpc("amimaper_confirm_admin_bootstrap",{p_operation:operation})).error?.code,"42501");
@@ -59,7 +59,7 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   console.log("PASS post-continuity missing-target and eligible-target bootstrap denial");
  }finally{
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.auth_admin_bootstrap WHERE singleton; DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id IN ("+q(target)+","+q(second)+");");
+  sql("DELETE FROM public.users WHERE id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.auth_admin_bootstrap WHERE singleton; DELETE FROM amimaper_private.admin_handoff_reissues WHERE target_id IN ("+q(target)+","+q(second)+"); DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id IN ("+q(target)+","+q(second)+");");
   if(authId)expect(await service.auth.admin.deleteUser(authId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"0");
  }
