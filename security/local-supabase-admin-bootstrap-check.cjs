@@ -25,6 +25,10 @@ async function checkAdminBootstrap({api,anonKey,service,sql,expect,options,totp}
   denyReservation(second,randomUUID());
   const created=expect(await service.auth.admin.createUser({email:alias,password,email_confirm:true,app_metadata:{amimaper_admin_bootstrap_operation:operation}}));
   authId=created.user.id;
+  sql("DO $fixture$ BEGIN INSERT INTO amimaper_private.auth_links(auth_user_id,legacy_user_id) VALUES("+q(authId)+","+q(target)+"); RAISE EXCEPTION 'Unexpected unaudited bootstrap link'; EXCEPTION WHEN insufficient_privilege THEN IF SQLERRM<>'Audited delivery required' THEN RAISE; END IF; END $fixture$;");
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE auth_user_id="+q(authId)+";"),"0");
+  assert.equal(jobState(),"pending");
+  console.log("PASS unaudited bootstrap link denied without consuming reservation");
   const delivered=await require("./local-supabase-admin-handoff-reissue-check.cjs").checkAdminHandoffReissue({api,anonKey,service,sql,expect,options,totp,operationId:operation,authId,target,password,purpose:"admin_bootstrap",confirm:(c,op)=>c.rpc("amimaper_confirm_admin_bootstrap",{p_operation:op})});
   expect(await signInWithLegacyIdPreview(client,target,delivered));
   assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);

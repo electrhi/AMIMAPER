@@ -131,7 +131,8 @@ async function checkRealBrowser({api,anonKey,service,admin,sql,expect,options,to
   assert.equal(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.reserve_admin_enrollment("+q(adminId)+","+q(operation)+");"),alias);
   assert.equal(expect(await admin.rpc("amimaper_approve_admin_enrollment",{p_operation:operation})),true);
   const created=expect(await service.auth.admin.createUser({email:alias,password:initial,email_confirm:true,app_metadata:{amimaper_admin_enrollment_operation:operation}})).user;
-  expect(await signInWithLegacyIdPreview(tmp,adminId,initial));
+  const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:operation,authId:created.id,target:adminId,password:initial,purpose:"admin_enrollment"});
+  expect(await signInWithLegacyIdPreview(tmp,adminId,delivered));
   const factor=expect(await tmp.auth.mfa.enroll({factorType:"totp",friendlyName:"real-browser-fixture"}));
   if(Date.now()%30000>26000)await wait(31000-Date.now()%30000);
   expect(await tmp.auth.mfa.challengeAndVerify({factorId:factor.id,code:totp(factor.totp.secret)}));
@@ -139,7 +140,7 @@ async function checkRealBrowser({api,anonKey,service,admin,sql,expect,options,to
   expect(await tmp.auth.signOut({scope:"local"}));
   const newAdminPw=newPassword(),a=await contextFor();
   try{
-   await login(a.page,adminId,initial);
+   await login(a.page,adminId,delivered);
    await a.page.getByRole("heading",{name:"관리자 OTP 인증"}).waitFor();
    assert.equal(a.reads(),0);
    await otp(a.page,factor.totp.secret);
@@ -165,7 +166,7 @@ async function checkRealBrowser({api,anonKey,service,admin,sql,expect,options,to
   if(http.listening){http.closeAllConnections();await new Promise(resolve=>http.close(resolve));}
   if(preview&&preview.exitCode===null){preview.kill();await new Promise(resolve=>preview.once("exit",resolve));}
   await tmp.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+names+");");
+  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id IN ("+names+");");
   for(const id of ids){const authId=sql("SELECT id FROM auth.users WHERE email="+q(await legacyIdPreviewEmail(id))+";");if(authId)expect(await service.auth.admin.deleteUser(authId));}
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),baseline);
  }

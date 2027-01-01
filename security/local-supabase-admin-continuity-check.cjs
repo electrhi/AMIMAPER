@@ -30,9 +30,20 @@ async function checkAdminContinuity({api,anonKey,service,sql,expect,options,totp
   expect(await signInWithLegacyIdPreview(standby,standbyTarget,initial));
   const factor=expect(await standby.auth.mfa.enroll({factorType:"totp",friendlyName:"standby-fixture"}));
   await challenge(standby,factor);
+  // Negative control: actual aal2 and valid approval are insufficient
+  // without a consumed durable handoff, even with a leaked initial password.
+  assert.equal(expect(await standby.auth.mfa.getAuthenticatorAssuranceLevel()).currentLevel,"aal2");
+  assert.equal((await standby.rpc("amimaper_confirm_admin_enrollment",{p_operation:op})).error?.code,"42501");
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE auth_user_id="+q(standbyId)+";"),"0");
+  assert.equal(sql("SELECT state FROM amimaper_private.auth_admin_enrollment WHERE operation_id="+q(op)+";"),"approved");
+  assert.deepEqual(expect(await standby.rpc("amimaper_auth_profile")),[]);
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.credential_handoff_journal WHERE operation_id="+q(op)+";"),"0");
+  const delivered=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:op,authId:standbyId,target:standbyTarget,password:initial,purpose:"admin_enrollment"});
+  assert.equal(delivered,initial);
   assert.equal(expect(await standby.rpc("amimaper_confirm_admin_enrollment",{p_operation:op})),true);
+  console.log("PASS standby administrator missing durable audit denied even with actual aal2; audited delivery restores approved enrollment");
   expectStats(2,1,1,1);
-  await completeFirstLogin({api,anonKey,service,client:standby,sql,expect,options,target:standbyTarget,initialPassword:initial,totp,factor,passwordForFixture:standbyPassword});
+  await completeFirstLogin({api,anonKey,service,client:standby,sql,expect,options,target:standbyTarget,initialPassword:delivered,totp,factor,passwordForFixture:standbyPassword});
   expectStats(2,2,2,0);
   // Simulate loss of both administrators' usable MFA sessions. Both still
   // have registered factors, illustrating why counts are not access proof.
@@ -65,7 +76,7 @@ async function checkAdminContinuity({api,anonKey,service,sql,expect,options,totp
   console.log("PASS real pre-enrolled standby administrator MFA continuity drill and ordinary administrator recovery");
  }finally{
   await standby.auth.signOut({scope:"local"});
-  sql("DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_auth_id="+q(regularId)+" OR approver_auth_id="+q(standbyId||regularId)+"; DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id="+q(standbyTarget)+"; DELETE FROM public.users WHERE id="+q(standbyTarget)+";");
+  sql("DELETE FROM amimaper_private.admin_mfa_recovery_jobs WHERE target_auth_id="+q(regularId)+" OR approver_auth_id="+q(standbyId||regularId)+"; DELETE FROM amimaper_private.auth_admin_enrollment WHERE target_id="+q(standbyTarget)+"; DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id="+q(standbyTarget)+"; DELETE FROM public.users WHERE id="+q(standbyTarget)+";");
   if(standbyId)expect(await service.auth.admin.deleteUser(standbyId));
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links;"),"1");
   assert.equal(sql("SELECT count(*) FROM public.users WHERE id="+q(standbyTarget)+";"),"0");

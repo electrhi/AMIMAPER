@@ -147,22 +147,30 @@ BEGIN
 END $body$;
 REVOKE ALL ON FUNCTION amimaper_private.admin_handoff_identity(uuid,uuid,text,text),amimaper_private.record_admin_handoff(uuid,uuid,text,text,integer),amimaper_private.consume_admin_handoff(uuid,uuid,text),amimaper_private.retire_admin_handoff(uuid) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 
--- Managed audited admin reservations may link only after delivery was
--- consumed. Reissue also requires a fresh session and a newly enrolled
--- single verified TOTP. Other existing fixture paths without a journal
--- retain their previous behavior; deployment must consolidate issuance.
+-- All marked administrator reservations must have consumed audited delivery.
+-- Reissue also requires a fresh session and a newly enrolled single verified
+-- TOTP. Unmarked legacy integration identities remain a separate cutover gate.
 CREATE FUNCTION amimaper_private.check_admin_handoff_before_link()
 RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $body$
-DECLARE j amimaper_private.credential_handoff_journal;r amimaper_private.admin_handoff_reissues;meta jsonb;v_op text;
+DECLARE j amimaper_private.credential_handoff_journal;r amimaper_private.admin_handoff_reissues;meta jsonb;v_op text;v_purpose text;
 BEGIN
  SELECT raw_app_meta_data INTO meta FROM auth.users WHERE id=NEW.auth_user_id;
- v_op:=coalesce(meta->>'amimaper_admin_bootstrap_operation',meta->>'amimaper_admin_enrollment_operation');
- IF v_op IS NULL THEN RETURN NEW; END IF;
+ IF meta ? 'amimaper_admin_bootstrap_operation' AND meta ? 'amimaper_admin_enrollment_operation' THEN
+  RAISE EXCEPTION 'Conflicting enrollment markers' USING ERRCODE='42501';
+ END IF;
+ IF meta ? 'amimaper_admin_bootstrap_operation' THEN
+  v_op:=meta->>'amimaper_admin_bootstrap_operation';v_purpose:='admin_bootstrap';
+ ELSIF meta ? 'amimaper_admin_enrollment_operation' THEN
+  v_op:=meta->>'amimaper_admin_enrollment_operation';v_purpose:='admin_enrollment';
+ ELSE RETURN NEW; END IF;
+ IF v_op IS NULL THEN RAISE EXCEPTION 'Invalid enrollment marker' USING ERRCODE='42501'; END IF;
  IF v_op !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN RAISE EXCEPTION 'Invalid enrollment marker' USING ERRCODE='42501'; END IF;
  PERFORM pg_advisory_xact_lock(671032,1);
  SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=v_op::uuid FOR SHARE;
- IF NOT FOUND THEN RETURN NEW; END IF;
- IF j.auth_user_id IS DISTINCT FROM NEW.auth_user_id OR j.target_id IS DISTINCT FROM NEW.legacy_user_id THEN RAISE EXCEPTION 'Delivery identity changed' USING ERRCODE='42501'; END IF;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Audited delivery required' USING ERRCODE='42501'; END IF;
+ IF j.auth_user_id IS DISTINCT FROM NEW.auth_user_id OR j.target_id IS DISTINCT FROM NEW.legacy_user_id OR j.purpose IS DISTINCT FROM v_purpose THEN RAISE EXCEPTION 'Delivery identity changed' USING ERRCODE='42501'; END IF;
+ IF NOT amimaper_private.admin_handoff_reserved_identity(j.operation_id,NEW.auth_user_id,NEW.legacy_user_id,v_purpose)
+ THEN RAISE EXCEPTION 'Enrollment approval no longer valid' USING ERRCODE='42501'; END IF;
  SELECT * INTO r FROM amimaper_private.admin_handoff_reissues WHERE original_operation=j.operation_id FOR SHARE;
  IF NOT FOUND THEN
   IF j.state<>'consumed' THEN RAISE EXCEPTION 'Delivery not confirmed' USING ERRCODE='42501'; END IF;
