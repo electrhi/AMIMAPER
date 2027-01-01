@@ -19,7 +19,22 @@ async function completeFirstLogin({api,anonKey,service,client,sql,expect,options
  await assert.rejects(changeInitialPassword({api,caller:client,service},{password:initialPassword,operationId:randomUUID()}),/INVALID_NEW_PASSWORD/);
  const password="New-"+randomBytes(20).toString("hex")+"!a9",op=randomUUID();
  const oldToken=session.access_token;
- assert.equal((await changeInitialPassword({api,caller:client,service},{password,operationId:op})).ok,true);
+ const http=require("./auth-first-login-http-local.cjs").createFirstLoginServer({api,anonKey,service});
+ await new Promise((resolve,reject)=>{http.once("error",reject);http.listen(0,"127.0.0.1",resolve);});
+ try{
+  const endpoint="http://127.0.0.1:"+http.address().port+"/first-login";
+  const post=(body,token=session.access_token,origin="http://127.0.0.1:4173")=>fetch(endpoint,{method:"POST",headers:{Origin:origin,Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+  assert.equal((await post({operationId:op,password},session.access_token,"http://invalid.example")).status,403);
+  assert.equal((await post({operationId:op,password},"invalid")).status,401);
+  assert.equal((await post({operationId:op,password,target:"other"})).status,400);
+  assert.equal((await post({operationId:op,password:"x".repeat(9000)})).status,413);
+  assert.equal((await post({operationId:op,password:initialPassword})).status,400);
+  const response=await post({operationId:op,password});
+  assert.equal(response.status,200);assert.equal(response.headers.get("cache-control"),"no-store");
+  assert.deepEqual(await response.json(),{ok:true,operationId:op});
+  assert.equal((await post({operationId:op,password})).status>=400,true);
+ }finally{http.closeAllConnections();await new Promise(resolve=>http.close(resolve));}
+ console.log("PASS real loopback first-login HTTP Auth token, origin, body limits, update and replay denial");
  const stale=createClient(api,anonKey,{...options,global:{headers:{Authorization:"Bearer "+oldToken}}});
  const denied=await stale.rpc("amimaper_auth_profile");assert(denied.error||denied.data.length===0);
  if(workbook)assert((await stale.storage.from("excels").download("old.xlsx")).error);

@@ -20,6 +20,7 @@ const XLSX = require("xlsx");
   let managedProfile={worker_type:"모뎀작업자",can_view_others:false,Group:1,category:2},profileEdits=0;
   let rejectMarker=false,adminAal="aal1",managedFile="fixture.xlsx",assignmentCalls=0,rejectAssignment=false;
   let legacyLogins=0,secureWrites=0,logout=0,profileMode="linked",mapReads=0,adminLocationReads=0;
+  let firstLoginCalls=0,firstLoginFailure=true;
   const authUser={id:"12345678-1234-4234-8234-123456789abc",aud:"authenticated",role:"authenticated",email:"fixture@example.invalid",app_metadata:{},user_metadata:{},created_at:"2026-01-01T00:00:00Z"};
   const loginIdentifier=legacyIdMode?account.id:authUser.email;
   const expectedEmail=legacyIdMode?require("node:crypto").createHash("sha256").update(account.id).digest("hex")+"@amimaper.example.com":authUser.email;
@@ -51,6 +52,17 @@ const XLSX = require("xlsx");
   await context.route("**/*",async route=>{
    const req=route.request(),u=new URL(req.url());
    if(u.origin==="http://127.0.0.1:4173")return route.continue();
+   if(loginGateMode&&u.origin==="http://127.0.0.1:54325"){
+    const headers={"access-control-allow-origin":"http://127.0.0.1:4173","access-control-allow-headers":"authorization, content-type","access-control-allow-methods":"POST, OPTIONS"};
+    if(req.method()==="OPTIONS")return route.fulfill({status:204,headers});
+    assert.equal(u.pathname,"/first-login");assert.equal(req.method(),"POST");
+    assert.equal(req.headers().authorization,"Bearer "+jwt);
+    assert.equal(profileMode,"passwordPending");
+    const p=req.postDataJSON();assert.deepEqual(Object.keys(p).sort(),["operationId","password"]);
+    assert.equal(p.password,"fixture-new-password!");firstLoginCalls++;
+    if(firstLoginFailure){profileMode="reviewPending";return route.fulfill({status:409,headers,contentType:"application/json",body:JSON.stringify({error:"change_not_confirmed",operationId:p.operationId})});}
+    account.password=p.password;profileMode="linked";return route.fulfill({status:200,headers,contentType:"application/json",body:JSON.stringify({ok:true,operationId:p.operationId})});
+   }
    if(u.origin!=="http://127.0.0.1:54321")return route.abort();
    const headers={"access-control-allow-origin":"*","access-control-allow-headers":"*","access-control-allow-methods":"*"};
    const reply=(status,body)=>route.fulfill({status,headers,contentType:"application/json",body:JSON.stringify(body)});
@@ -195,6 +207,25 @@ const XLSX = require("xlsx");
      await reload;
      await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
     }
+    for(const failure of [true,false]){
+     firstLoginFailure=failure;profileMode="passwordPending";
+     await page.getByPlaceholder("아이디를 입력하세요").fill(loginIdentifier);
+     await page.getByPlaceholder("비밀번호를 입력하세요").fill(account.password);
+     await page.getByRole("button",{name:"로그인",exact:true}).click();
+     await page.getByRole("heading",{name:"최초 비밀번호 변경 필요"}).waitFor();
+     const pw=page.getByLabel("최초 로그인 새 비밀번호",{exact:true}),cf=page.getByLabel("최초 로그인 새 비밀번호 확인",{exact:true}),submit=page.getByRole("button",{name:"최초 비밀번호 변경",exact:true});
+     const before=firstLoginCalls;
+     await pw.fill("fixture-new-password!");await cf.fill("wrong");await submit.click();
+     await page.getByText("새 비밀번호 16자 이상, UTF-8 64바이트 이하 및 확인값을 확인하세요.",{exact:true}).waitFor();assert.equal(firstLoginCalls,before);
+     await cf.fill("fixture-new-password!");await submit.click();
+     await page.getByText(failure?"비밀번호 변경 결과 미확인 · 자동 재시도하지 마세요. 관리자에게 문의하세요.":"비밀번호 변경 완료 · 로그아웃 후 새 비밀번호로 로그인하세요.",{exact:true}).waitFor();
+     assert.equal(firstLoginCalls,before+1);assert(await submit.isDisabled());
+     assert.equal(await pw.inputValue(),"");assert.equal(await cf.inputValue(),"");assert.equal(await page.locator("#map").count(),0);assert.equal(mapReads,0);
+     assert(!(await page.evaluate(()=>JSON.stringify(localStorage)+JSON.stringify(sessionStorage))).includes("fixture-new-password!"));
+     const reload=page.waitForEvent("load");await page.getByRole("button",{name:"로그인 취소"}).click();await reload;
+     await page.getByRole("button",{name:"로그인",exact:true}).waitFor();
+    }
+    console.log("PASS browser first-login password confirmation, no credential persistence, uncertain outcome and fresh login");
    }
    profileMode="linked";
   }
