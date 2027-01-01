@@ -67,9 +67,10 @@ BEGIN
       next_attempt_at=now_at+make_interval(secs=>30*j.attempts) WHERE data_file=j.data_file;
    END IF;
   ELSE
-   -- A normalized wake-up, not historical object bytes. Handler reads current Storage.
+   -- Versioned wake-up, not historical object bytes. The worker reads the
+   -- generation already created by the Storage mutation; it never invalidates.
    req:=net.http_post(url:=p_url,
-     body:=jsonb_build_object('schema','storage','table','objects','type','UPDATE','record',jsonb_build_object('bucket_id','excels','name',j.data_file),'old_record',NULL),
+     body:=jsonb_build_object('schema','storage','table','objects','type','UPDATE','record',jsonb_build_object('bucket_id','excels','name',j.data_file),'old_record',NULL,'revision',j.revision::text),
      headers:=jsonb_build_object('Content-Type','application/json','Authorization','Bearer '||p_secret),timeout_milliseconds:=15000);
    UPDATE amimaper_private.storage_webhook_outbox SET state='inflight',request_id=req,attempts=attempts+1,
      response_deadline=now_at+interval '45 seconds' WHERE data_file=j.data_file;

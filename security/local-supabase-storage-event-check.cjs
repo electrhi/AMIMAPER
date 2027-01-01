@@ -48,7 +48,9 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
   assert(["amimaper_begin_inventory","amimaper_publish_generation"].includes(name));assert.equal(args.p_file,file);
   return expect(await service.rpc(name,args));
  };
- const handle=createHandler({secret,snapshot,rpc});
+ // Historical raw-event fixtures deliberately exercise the old generation-start
+ // semantics. The reusable server below does not have this invalidating RPC.
+ const handle=createHandler({secret,snapshot,rpc,generationFor:file=>rpc("amimaper_begin_inventory",{p_file:file})});
  const deliver=e=>handle(secret,e);
  expect(await bucket.upload(staged,first,{contentType:mime,upsert:false}));
  assert.deepEqual(eventFiles(event("INSERT",staged)),[]);
@@ -400,7 +402,9 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
   // A newly installed RPC is not necessarily visible in the REST schema cache.
   // Confirm SQL privileges, then a positive service control, before testing denial.
   for(const role of ["anon","authenticated","authenticator","service_role"]){
-   assert.equal(sql("SELECT has_function_privilege('"+role+"','public.amimaper_webhook_object_exists(text)','EXECUTE');"),role==="service_role"?"t":"f");
+   for(const signature of ["amimaper_webhook_object_exists(text)","amimaper_webhook_generation(text,text)"]){
+    assert.equal(sql("SELECT has_function_privilege('"+role+"','public."+signature+"','EXECUTE');"),role==="service_role"?"t":"f");
+   }
   }
   sql("NOTIFY pgrst, 'reload schema';");
   const cacheDeadline=Date.now()+12000;
@@ -419,7 +423,16 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    console.log("Existence REST "+role+" denial: "+String(denied.error?.code||"none"));
    assert.equal(denied.error?.code,"42501");
   }
-  console.log("PASS existence RPC schema readiness and SQL/REST authorization");
+  const revisionArgs={p_file:file,p_revision:String(outbox().revision)};
+  let fenceReady;
+  do{
+   fenceReady=await service.rpc("amimaper_webhook_generation",revisionArgs);
+   if(!fenceReady.error||fenceReady.error.code!=="PGRST202")break;
+   await new Promise(r=>setTimeout(r,250));
+  }while(Date.now()<cacheDeadline);
+  assert.equal(fenceReady.error,null);assert.equal(fenceReady.data,null);
+  for(const client of [admin,worker])assert.equal((await client.rpc("amimaper_webhook_generation",revisionArgs)).error?.code,"42501");
+  console.log("PASS existence and read-only generation RPC schema readiness and SQL/REST authorization");
   // Inject only the response for a single fixture download; all other calls
   // still use the real local REST/Storage services.
   let downloadFault=0;
@@ -435,14 +448,17 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    const post=(token,event)=>fetch(endpoint,{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},body:JSON.stringify(event)});
    const denied=await post("invalid",insert);assert.equal(denied.status,401);
    const invalid=await post(secret,{schema:"public"});assert.equal(invalid.status,400);
+   assert.equal((await post(secret,insert)).status,400,"Unversioned event must fail closed");
    const stagedEvent=await post(secret,{schema:"storage",table:"objects",type:"INSERT",record:{bucket_id:"excels",name:staged}});assert.equal(stagedEvent.status,400);
    const oversize=await post(secret,{padding:"x".repeat(17000)});assert.equal(oversize.status,413);
    const wrongMethod=await fetch(endpoint);assert.equal(wrongMethod.status,405);
    const wrongType=await fetch(endpoint,{method:"POST",headers:{Authorization:"Bearer "+secret,"Content-Type":"text/plain"},body:"{}"});assert.equal(wrongType.status,415);
    const adapterTick=()=>Number(sql("SET amimaper.reviewed_cutover='approved-isolated-test'; SELECT amimaper_private.storage_webhook_tick("+quote(endpoint)+","+quote(secret)+");"));
    expect(await bucket.upload(file,first,{contentType:mime,upsert:false}));
+   const oldRevision=String(outbox().revision),firstGeneration=generation();
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
    assert.equal(outbox().state,"done");assert.deepEqual(inventory(),[{meter_id:"01001",lat:36,lng:127,no_coord:false}]);
+   assert.equal(generation(),firstGeneration,"Webhook must not start a new generation");
    expect(await bucket.update(file,second,{contentType:mime,upsert:false}));
    assert.equal((await service.rpc("amimaper_webhook_object_exists",{p_name:file})).data,true);
    downloadFault=404;
@@ -460,6 +476,50 @@ async function checkLocalStorageEvents({api,serviceKey,service,admin,worker,sql,
    assert.equal(outbox().state,"done");assert.equal(outbox().attempts,3);
    console.log("PASS injected Storage 404/503 with real existence RPC, pending retry and third-attempt recovery");
    assert.deepEqual(inventory(),[{meter_id:"01002",lat:36.2,lng:127.2,no_coord:false}]);
+   const wake=revision=>({schema:"storage",table:"objects",type:"UPDATE",record:{bucket_id:"excels",name:file},old_record:null,revision});
+   const completed=outbox(),completedGeneration=generation(),completedRows=inventory();
+   // A delayed previous revision or duplicate completed revision must not
+   // perform even the failing download, or mutate the latest generation.
+   downloadFault=503;
+   assert.equal((await post(secret,wake(oldRevision))).status,204);
+   assert.equal((await post(secret,wake(String(completed.revision)))).status,204);
+   assert.deepEqual(outbox(),completed);assert.equal(generation(),completedGeneration);assert.deepEqual(inventory(),completedRows);
+   downloadFault=0;
+   // Hold a real older worker after both snapshots, just before its SQL
+   // publication. A second instance processes the newer Storage mutation.
+   // This simulates multi-instance delivery; no pg_net parallelism assumption.
+   expect(await bucket.update(file,first,{contentType:mime,upsert:false}));
+   const delayedRevision=String(outbox().revision);
+   let entered,release;
+   const started=new Promise(r=>entered=r),blocked=new Promise(r=>release=r);
+   let delayOnce=true;
+   const delayedFetch=async(url,options)=>{
+    if(delayOnce&&url===api+"/rest/v1/rpc/amimaper_publish_generation"){
+     delayOnce=false;entered();await blocked;
+     // Give the deferred request its own timeout after releasing the fixture.
+     return fetch(url,{...options,signal:AbortSignal.timeout(10000)});
+    }
+    return fetch(url,options);
+   };
+   const delayedServer=http.createServer({requestTimeout:20000,headersTimeout:10000},require("./storage-webhook-server-candidate.cjs").createLocalWebhook({api,key:serviceKey,secret,fetchImpl:delayedFetch}));
+   await new Promise((resolve,reject)=>{delayedServer.once("error",reject);delayedServer.listen(0,host,resolve);});
+   let delayed;
+   try{
+    delayed=fetch("http://"+host+":"+delayedServer.address().port+"/storage-webhook",{method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+secret},body:JSON.stringify(wake(delayedRevision)),signal:AbortSignal.timeout(45000)});
+    let timer;
+    try{await Promise.race([started,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Delayed publication not reached")),10000);})]);}
+    finally{clearTimeout(timer);}
+    expect(await bucket.update(file,third,{contentType:mime,upsert:false}));
+    const latestGeneration=generation();
+    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
+    const newest=outbox();assert.equal(newest.state,"done");
+    const latestRows=[{meter_id:"01003",lat:36.3,lng:127.3,no_coord:false}];
+    assert.deepEqual(inventory(),latestRows);
+    release();assert.equal((await delayed).status,503,"Older in-flight publication must be denied");
+    assert.equal(generation(),latestGeneration);assert.deepEqual(inventory(),latestRows);assert.deepEqual(outbox(),newest);
+    assert((await download(file)).equals(third));assert.equal(snapshotExisting(),baseline);
+    console.log("PASS real delayed and duplicate webhook no-op, concurrent stale publication denial and latest inventory preservation");
+   }finally{release();if(delayed)await delayed.catch(()=>{});delayedServer.closeAllConnections();await new Promise(resolve=>delayedServer.close(resolve));}
    expect(await bucket.remove([file]));
    assert.equal(adapterTick(),1);await result(outbox().request,204);assert.equal(adapterTick(),0);
    assert.deepEqual(inventory(),[]);assert.equal(snapshotExisting(),baseline);

@@ -12,13 +12,16 @@ function eventFiles(event){
  return [...files];
 }
 // Server-only handler. snapshot must read current Storage objects, never event bytes.
-// Webhook delivery is asynchronous: this does not guarantee immediate invalidation at upload time.
-function createHandler({secret,snapshot,rpc}){
+// The dispatcher supplies a generation resolver. The reusable HTTP adapter
+// uses a read-only revision fence; only historical isolated fixtures begin a generation.
+function createHandler({secret,snapshot,rpc,generationFor}){
+ if(typeof generationFor!=="function")throw Error("Generation resolver required");
  if(typeof secret!=="string"||secret.length<32)throw Error("Webhook secret required");
  return async function handle(token,event){
   if(!timingSafeEqual(hash(String(token??"")),hash(secret)))throw Error("Unauthorized");
   for(const file of eventFiles(event)){
-   const generation=await rpc("amimaper_begin_inventory",{p_file:file});
+   const generation=await generationFor(file,event);
+   if(generation===null)continue; // superseded or already terminal; never invalidate
    const a=await snapshot(file);
    if(!a.workbook)continue;
    const rows=coordinates(a.workbook,a.cache);

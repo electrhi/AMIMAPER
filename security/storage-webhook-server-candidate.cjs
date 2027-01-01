@@ -5,6 +5,7 @@ const {createHandler,eventFiles}=require("./storage-event-candidate.cjs");
 const {validateWorkbook}=require("./workbook-preflight.cjs");
 const MB=1024*1024;
 const hash=s=>createHash("sha256").update(s).digest();
+const validVersion=v=>typeof v==="string"&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n;
 const fileName=f=>typeof f==="string"&&Buffer.byteLength(f)<=220&&/^[^/\\\x00-\x1f\x7f]+\.xlsx?$/i.test(f)&&!/^geoCache_/i.test(f);
 async function bounded(res,max){
  if(!res.body)throw Error("EMPTY_BODY");
@@ -25,13 +26,13 @@ function createLocalWebhook({api,key,secret,fetchImpl=fetch}){
   if(!res.ok){await res.body?.cancel();throw Error("UPSTREAM_FAILURE");}return res;
  }
  async function rpc(name,args){
-  if(!["amimaper_webhook_object_exists","amimaper_begin_inventory","amimaper_publish_generation"].includes(name))throw Error("RPC_DENIED");
+  if(!["amimaper_webhook_object_exists","amimaper_webhook_generation","amimaper_publish_generation"].includes(name))throw Error("RPC_DENIED");
   const body=JSON.stringify(args);if(Buffer.byteLength(body)>64*MB)throw Error("RPC_LIMIT");
   const res=await request("/rest/v1/rpc/"+name,{method:"POST",headers:{"content-type":"application/json"},body});
   const bytes=res.status===204?Buffer.alloc(0):await bounded(res,65536);
   const value=bytes.length?JSON.parse(bytes.toString("utf8")):null;
   if(name==="amimaper_webhook_object_exists"&&typeof value!=="boolean")throw Error("INVALID_EXISTENCE");
-  if(name==="amimaper_begin_inventory"&&(!Number.isSafeInteger(value)||value<1))throw Error("INVALID_GENERATION");
+  if(name==="amimaper_webhook_generation"&&value!==null&&!validVersion(value))throw Error("INVALID_GENERATION");
   return value;
  }
  async function object(name,max){
@@ -42,7 +43,7 @@ function createLocalWebhook({api,key,secret,fetchImpl=fetch}){
   if(!bytes.length)throw Error("EMPTY_OBJECT");
   return bytes;
  }
- const handle=createHandler({secret,rpc,snapshot:async file=>{
+ const handle=createHandler({secret,rpc,generationFor:(file,event)=>rpc("amimaper_webhook_generation",{p_file:file,p_revision:event.revision}),snapshot:async file=>{
   if(!fileName(file)||!file.toLowerCase().endsWith(".xlsx"))throw Error("UNSUPPORTED_WORKBOOK");
   const workbook=await object(file,50*MB);
   if(!workbook)return {workbook:null,cache:null};
@@ -67,7 +68,7 @@ function createLocalWebhook({api,key,secret,fetchImpl=fetch}){
     let event,files;
     try{event=JSON.parse(Buffer.concat(parts).toString("utf8"));files=eventFiles(event);}
     catch{return finish(400);}
-    if(files.length!==1||!fileName(files[0]))return finish(400);
+    if(files.length!==1||!fileName(files[0])||!validVersion(event.revision))return finish(400);
     if(!files[0].toLowerCase().endsWith(".xlsx"))return finish(422);
     await handle(secret,event);return finish(204);
    }finally{busy=false;}
