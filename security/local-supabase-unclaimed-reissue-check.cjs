@@ -4,7 +4,8 @@ const assert=require("node:assert/strict");
 const {randomBytes,randomUUID}=require("node:crypto");
 const {createClient}=require("@supabase/supabase-js");
 const {provisionLocalWorker}=require("./auth-provision-local-candidate.cjs");
-const {createCredentialHandoff}=require("./credential-handoff-local.cjs");
+const {createAuditedAdminHandoff}=require("./credential-handoff-audited-local.cjs");
+const {localHandoffJournal}=require("./local-supabase-audited-admin-handoff-check.cjs");
 const {completeFirstLogin}=require("./local-supabase-first-login-check.cjs");
 async function checkUnclaimedReissue({api,anonKey,service,admin,sql,expect,options,target}){
  assert.equal(process.env.AMIMAPER_ISOLATED_STACK_TEST,"true");assert.equal(api,"http://127.0.0.1:54321");
@@ -12,17 +13,21 @@ async function checkUnclaimedReissue({api,anonKey,service,admin,sql,expect,optio
  const q=v=>"'"+String(v).replace(/'/g,"''")+"'";
  const setup="SET amimaper.reviewed_cutover='approved-isolated-test'; ";
  const client=createClient(api,anonKey,options),probe=createClient(api,anonKey,options);
- const expired=createCredentialHandoff({api,ttlMs:10}),replacement=createCredentialHandoff({api});
+ const oldJournal=localHandoffJournal(sql,"worker_provision"),newJournal=localHandoffJournal(sql,"worker_reissue");
+ const expired=createAuditedAdminHandoff({api,ttlMs:250,journal:oldJournal}),replacement=createAuditedAdminHandoff({api,journal:newJournal});
  try{
   // Test deliberately retains the synthetic original password to prove it
   // still works after handoff expiry, then fails after actual Auth rotation.
   const issued=await provisionLocalWorker({api,caller:admin,service},{target,operationId:randomUUID()});
-  const descriptor=expired.issue({...issued,target});
-  await new Promise(r=>setTimeout(r,30));
+  const descriptor=await expired.issue({...issued,target,purpose:"worker_provision"});
+  await new Promise(r=>setTimeout(r,350));
   assert.equal(expired.audit()[0].state,"expired");
-  assert.throws(()=>expired.claim({...descriptor,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  await assert.rejects(expired.claim({...descriptor,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  assert.equal(await oldJournal.retire({operationId:issued.operationId}),true);
+  assert.equal(sql("SELECT state FROM amimaper_private.credential_handoff_journal WHERE operation_id="+q(issued.operationId)+";"),"expired");
   expect(await signInWithLegacyIdPreview(client,target,issued.password));
-  assert.equal(expect(await client.rpc("amimaper_login_gate")),"password_change_required");
+  assert.equal(expect(await client.rpc("amimaper_login_gate")),"review_required");
+  assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error?.code,"42501");
   const oldSession=expect(await client.auth.getSession()).session;
   const stale=createClient(api,anonKey,{...options,global:{headers:{Authorization:"Bearer "+oldSession.access_token}}});
   const id=issued.authId,op=randomUUID();
@@ -63,9 +68,14 @@ async function checkUnclaimedReissue({api,anonKey,service,admin,sql,expect,optio
   const gate=await stale.rpc("amimaper_login_gate");assert(gate.error||gate.data==="unavailable");
   assert((await stale.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error);
   await probe.auth.signOut({scope:"local"});
-  const fresh=replacement.issue({operationId:op,authId:id,target,password:temp});
-  const received=replacement.claim({...fresh,recipientVerified:true});
-  assert.throws(()=>replacement.claim({...fresh,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  expect(await signInWithLegacyIdPreview(client,target,temp));
+  assert.equal(expect(await client.rpc("amimaper_login_gate")),"review_required");
+  assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error?.code,"42501");
+  assert.equal(await oldJournal.consume({operationId:issued.operationId,authId:id,target}),false);
+  const fresh=await replacement.issue({operationId:op,authId:id,target,password:temp,purpose:"worker_reissue"});
+  const received=await replacement.claim({...fresh,recipientVerified:true});
+  await assert.rejects(replacement.claim({...fresh,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  assert.equal(sql("SELECT state FROM amimaper_private.credential_handoff_journal WHERE operation_id="+q(op)+";"),"consumed");
   expect(await signInWithLegacyIdPreview(client,target,received));
   assert.equal(expect(await client.rpc("amimaper_login_gate")),"password_change_required");
   assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:op})).error?.code,"55000");

@@ -35,6 +35,8 @@ BEGIN
  IF a.worker_type='관리자' AND ((auth.jwt()->>'aal') IS DISTINCT FROM 'aal2' OR NOT EXISTS(SELECT 1 FROM auth.mfa_factors f WHERE f.user_id=v_auth AND f.status='verified')) THEN RETURN 'mfa_required'; END IF;
  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=v_auth AND j.reissued_at IS NOT NULL AND v_session<=j.reissued_at) THEN RETURN 'unavailable'; END IF;
  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=v_auth AND j.completed_at IS NULL AND j.operation_id IS NOT NULL) THEN RETURN 'review_required'; END IF;
+ IF EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=v_auth AND j.completed_at IS NULL AND j.handoff_operation IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM amimaper_private.credential_handoff_journal h WHERE h.operation_id=j.handoff_operation AND h.auth_user_id=j.auth_user_id AND h.target_id=j.target_id AND h.purpose=j.handoff_purpose AND h.state='consumed')) THEN RETURN 'review_required'; END IF;
  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_jobs j WHERE j.auth_user_id=v_auth AND j.completed_at IS NULL) THEN RETURN 'password_change_required'; END IF;
  IF amimaper_private.active_auth_session() THEN RETURN 'ready'; END IF;
  RETURN 'unavailable';

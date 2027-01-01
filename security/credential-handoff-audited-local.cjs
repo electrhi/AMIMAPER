@@ -4,7 +4,7 @@ function createAuditedAdminHandoff({api,journal,ttlMs=600000}){
  const inner=createCredentialHandoff({api,ttlMs});
  if(!journal||typeof journal.issue!=="function"||typeof journal.consume!=="function"||typeof journal.retire!=="function")throw Error("INVALID_JOURNAL");
  async function issue({operationId,authId,target,password,purpose}){
-  if(!["admin_bootstrap","admin_enrollment"].includes(purpose))throw Error("INVALID_PURPOSE");
+  if(!["admin_bootstrap","admin_enrollment","worker_provision","worker_reissue","worker_recovery"].includes(purpose))throw Error("INVALID_PURPOSE");
   const descriptor=inner.issue({operationId,authId,target,password});
   try{
    if(await journal.issue({operationId,authId,target,purpose,ttlMs})!==true)throw Error();
@@ -26,6 +26,6 @@ function createAuditedAdminHandoff({api,journal,ttlMs=600000}){
   if(await journal.retire({operationId})!==true)throw Error("HANDOFF_PENDING_REVIEW");
   return true;
  }
- return Object.freeze({issue,claim,cancel,close:()=>inner.close()});
+ return Object.freeze({assertAvailable:inner.assertAvailable,issue,claim,cancel,audit:inner.audit,close:()=>inner.close()});
 }
 module.exports={createAuditedAdminHandoff};

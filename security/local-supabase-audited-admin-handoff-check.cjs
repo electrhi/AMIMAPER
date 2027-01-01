@@ -2,18 +2,23 @@
 const assert=require("node:assert/strict");
 const {randomUUID}=require("node:crypto");
 const {createAuditedAdminHandoff}=require("./credential-handoff-audited-local.cjs");
-async function auditedAdminDelivery({api,sql,operationId,authId,target,password,purpose,rotate} ){
+function localHandoffJournal(sql,purpose){
  const q=v=>"'"+String(v).replace(/'/g,"''")+"'",setup="SET amimaper.reviewed_cutover='approved-isolated-test'; ";
- const journal={
-  issue:async a=>sql(setup+"SELECT amimaper_private.record_admin_handoff("+[a.operationId,a.authId,a.target,a.purpose].map(q).join(",")+","+a.ttlMs+");")==="t",
-  consume:async a=>sql(setup+"SELECT amimaper_private.consume_admin_handoff("+[a.operationId,a.authId,a.target].map(q).join(",")+");")==="t",
+ const kind=purpose.startsWith("worker_")?"worker":"admin";
+ return {
+  issue:async a=>sql(setup+"SELECT amimaper_private.record_"+kind+"_handoff("+[a.operationId,a.authId,a.target,a.purpose].map(q).join(",")+","+a.ttlMs+");")==="t",
+  consume:async a=>sql(setup+"SELECT amimaper_private.consume_"+kind+"_handoff("+[a.operationId,a.authId,a.target].map(q).join(",")+");")==="t",
   retire:async a=>sql(setup+"SELECT amimaper_private.retire_admin_handoff("+q(a.operationId)+");")==="t"
  };
+}
+async function auditedAdminDelivery({api,sql,operationId,authId,target,password,purpose,rotate} ){
+ const q=v=>"'"+String(v).replace(/'/g,"''")+"'";
+ const journal=localHandoffJournal(sql,purpose);
  const h=createAuditedAdminHandoff({api,journal});
  try{
   for(const role of ["anon","authenticated","service_role","authenticator"]){
    assert.equal(sql("SELECT has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','SELECT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','INSERT') OR has_table_privilege("+q(role)+",'amimaper_private.credential_handoff_journal','UPDATE');"),"f");
-   for(const sig of ["record_admin_handoff(uuid,uuid,text,text,integer)","consume_admin_handoff(uuid,uuid,text)","retire_admin_handoff(uuid)","admin_handoff_identity(uuid,uuid,text,text)"])
+   for(const sig of ["record_admin_handoff(uuid,uuid,text,text,integer)","consume_admin_handoff(uuid,uuid,text)","retire_admin_handoff(uuid)","admin_handoff_identity(uuid,uuid,text,text)","record_worker_handoff(uuid,uuid,text,text,integer)","consume_worker_handoff(uuid,uuid,text)","worker_handoff_identity(uuid,uuid,text,text)","track_worker_handoff_version()"])
     assert.equal(sql("SELECT has_function_privilege("+q(role)+",'amimaper_private."+sig+"','EXECUTE');"),"f");
   }
   if(rotate){
@@ -43,4 +48,4 @@ async function auditedAdminDelivery({api,sql,operationId,authId,target,password,
   return delivered;
  }finally{h.close();}
 }
-module.exports={auditedAdminDelivery};
+module.exports={auditedAdminDelivery,localHandoffJournal};

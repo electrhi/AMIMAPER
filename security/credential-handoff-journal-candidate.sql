@@ -5,7 +5,7 @@ DO $$ BEGIN
 END $$;
 CREATE TABLE amimaper_private.credential_handoff_journal(
  operation_id uuid PRIMARY KEY, auth_user_id uuid NOT NULL,target_id text NOT NULL,
- purpose text NOT NULL CHECK(purpose IN ('admin_bootstrap','admin_enrollment')),
+ purpose text NOT NULL CHECK(purpose IN ('admin_bootstrap','admin_enrollment','worker_provision','worker_reissue','worker_recovery')),
  state text NOT NULL DEFAULT 'issued' CHECK(state IN ('issued','consumed','cancelled','expired')),
  issued_at timestamptz NOT NULL DEFAULT clock_timestamp(),expires_at timestamptz NOT NULL,
  issued_by name NOT NULL DEFAULT current_user,ended_at timestamptz,ended_by name,
@@ -188,4 +188,101 @@ END $body$;
 REVOKE ALL ON FUNCTION amimaper_private.check_admin_handoff_before_link() FROM PUBLIC,anon,authenticated,service_role,authenticator;
 CREATE TRIGGER amimaper_check_admin_handoff_before_link BEFORE INSERT ON amimaper_private.auth_links
 FOR EACH ROW EXECUTE FUNCTION amimaper_private.check_admin_handoff_before_link();
+
+-- Worker issuance links before delivery, but may not begin the mandatory
+-- password change until the exact current delivery has been consumed.
+ALTER TABLE amimaper_private.first_login_jobs ADD COLUMN handoff_operation uuid,
+ ADD COLUMN handoff_purpose text CHECK(handoff_purpose IN ('worker_provision','worker_reissue','worker_recovery')),
+ ADD CHECK((handoff_operation IS NULL)=(handoff_purpose IS NULL));
+
+CREATE FUNCTION amimaper_private.track_worker_handoff_version() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE v_marker text;
+BEGIN
+ IF TG_OP='INSERT' THEN
+  SELECT raw_app_meta_data->>'amimaper_provision_operation' INTO v_marker FROM auth.users WHERE id=NEW.auth_user_id;
+  IF v_marker IS NOT NULL THEN
+   NEW.handoff_operation:=v_marker::uuid;NEW.handoff_purpose:='worker_provision';
+  END IF;
+  RETURN NEW;
+ END IF;
+ IF OLD.handoff_operation IS NULL THEN RETURN NEW; END IF;
+ -- Rotation/recovery confirmation atomically replaces the delivery version.
+ IF OLD.operation_id IS NOT NULL AND NEW.operation_id IS NULL AND NEW.completed_at IS NULL AND NEW.reissued_at IS DISTINCT FROM OLD.reissued_at THEN
+  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=OLD.operation_id AND r.auth_user_id=OLD.auth_user_id AND r.target_id=OLD.target_id AND r.finished_at IS NULL) THEN
+   NEW.handoff_purpose:='worker_reissue';
+  ELSIF EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=OLD.operation_id AND r.auth_user_id=OLD.auth_user_id AND r.target_id=OLD.target_id AND r.finished_at IS NULL) THEN
+   NEW.handoff_purpose:='worker_recovery';
+  ELSE RAISE EXCEPTION 'Unknown worker delivery version' USING ERRCODE='42501';
+  END IF;
+  NEW.handoff_operation:=OLD.operation_id;
+ ELSIF NEW.handoff_operation IS DISTINCT FROM OLD.handoff_operation OR NEW.handoff_purpose IS DISTINCT FROM OLD.handoff_purpose THEN
+  RAISE EXCEPTION 'Worker delivery version changed' USING ERRCODE='42501';
+ END IF;
+ IF OLD.operation_id IS NULL AND NEW.operation_id IS NOT NULL AND OLD.completed_at IS NULL THEN
+  -- Owner reservation for rotation is permitted even without delivery,
+  -- but a still-live previous descriptor must first be retired.
+  IF EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=NEW.operation_id AND r.auth_user_id=OLD.auth_user_id AND r.target_id=OLD.target_id AND r.finished_at IS NULL) THEN
+   IF EXISTS(SELECT 1 FROM amimaper_private.credential_handoff_journal j WHERE j.operation_id=OLD.handoff_operation AND j.state='issued' AND j.expires_at>clock_timestamp()) THEN
+    RAISE EXCEPTION 'Retire previous delivery first' USING ERRCODE='55000';
+   END IF;
+  ELSE
+   IF NEW.operation_id=OLD.handoff_operation OR NOT EXISTS(
+    SELECT 1 FROM amimaper_private.credential_handoff_journal j WHERE j.operation_id=OLD.handoff_operation AND j.auth_user_id=OLD.auth_user_id AND j.target_id=OLD.target_id AND j.purpose=OLD.handoff_purpose AND j.state='consumed'
+   ) THEN RAISE EXCEPTION 'Audited worker delivery required' USING ERRCODE='42501'; END IF;
+  END IF;
+ END IF;
+ RETURN NEW;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.track_worker_handoff_version() FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE TRIGGER amimaper_track_worker_handoff_version BEFORE INSERT OR UPDATE ON amimaper_private.first_login_jobs
+FOR EACH ROW EXECUTE FUNCTION amimaper_private.track_worker_handoff_version();
+
+CREATE FUNCTION amimaper_private.worker_handoff_identity(p_operation uuid,p_auth uuid,p_target text,p_purpose text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.first_login_jobs; m jsonb; v_role text;
+BEGIN
+ PERFORM amimaper_private.provision_acl();
+ SELECT u.worker_type INTO v_role FROM public.users u JOIN amimaper_private.auth_links l ON l.legacy_user_id=u.id
+ WHERE l.auth_user_id=p_auth AND u.id=p_target AND u.worker_type IN ('계기작업자','모뎀작업자','개통') AND NOT (u.worker_type='개통' AND u.can_view_others IS TRUE) FOR SHARE OF u,l;
+ IF NOT FOUND THEN RETURN false; END IF;
+ SELECT * INTO j FROM amimaper_private.first_login_jobs WHERE auth_user_id=p_auth FOR SHARE;
+ IF NOT FOUND OR j.target_id IS DISTINCT FROM p_target OR j.completed_at IS NOT NULL OR j.operation_id IS NOT NULL
+ OR j.handoff_operation IS DISTINCT FROM p_operation OR j.handoff_purpose IS DISTINCT FROM p_purpose THEN RETURN false; END IF;
+ SELECT raw_app_meta_data INTO m FROM auth.users WHERE id=p_auth FOR SHARE;
+ IF NOT FOUND OR NOT EXISTS(SELECT 1 FROM amimaper_private.auth_provision_jobs p WHERE p.auth_user_id=p_auth AND p.target_id=p_target AND p.state='linked' AND p.operation_id::text=m->>'amimaper_provision_operation') THEN RETURN false; END IF;
+ IF p_purpose='worker_provision' THEN RETURN j.reissued_at IS NULL AND m->>'amimaper_provision_operation'=p_operation::text; END IF;
+ IF p_purpose='worker_reissue' THEN
+  RETURN m->>'amimaper_unclaimed_first_login_reissue'=p_operation::text AND EXISTS(SELECT 1 FROM amimaper_private.first_login_reissues r WHERE r.operation_id=p_operation AND r.auth_user_id=p_auth AND r.target_id=p_target AND r.worker_type=v_role AND r.finished_at IS NOT NULL AND r.new_version=j.reissued_at);
+ END IF;
+ IF p_purpose='worker_recovery' THEN
+  RETURN m->>'amimaper_first_login_recovery'=p_operation::text AND EXISTS(SELECT 1 FROM amimaper_private.first_login_recoveries r WHERE r.operation_id=p_operation AND r.auth_user_id=p_auth AND r.target_id=p_target AND r.worker_type=v_role AND r.finished_at IS NOT NULL);
+ END IF;
+ RETURN false;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.worker_handoff_identity(uuid,uuid,text,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
+CREATE FUNCTION amimaper_private.record_worker_handoff(p_operation uuid,p_auth uuid,p_target text,p_purpose text,p_ttl_ms integer)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ IF p_operation IS NULL OR p_auth IS NULL OR p_target IS NULL OR p_ttl_ms IS NULL OR p_ttl_ms NOT BETWEEN 1 AND 600000 THEN RAISE EXCEPTION 'Invalid handoff' USING ERRCODE='22023'; END IF;
+ IF amimaper_private.worker_handoff_identity(p_operation,p_auth,p_target,p_purpose) IS DISTINCT FROM true THEN RAISE EXCEPTION 'Handoff identity unavailable' USING ERRCODE='42501'; END IF;
+ INSERT INTO amimaper_private.credential_handoff_journal(operation_id,auth_user_id,target_id,purpose,expires_at)
+ VALUES(p_operation,p_auth,p_target,p_purpose,clock_timestamp()+p_ttl_ms*interval '1 millisecond');
+ RETURN true;
+END $body$;
+CREATE FUNCTION amimaper_private.consume_worker_handoff(p_operation uuid,p_auth uuid,p_target text)
+RETURNS boolean LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $body$
+DECLARE j amimaper_private.credential_handoff_journal;
+BEGIN
+ IF current_setting('amimaper.reviewed_cutover',true) IS DISTINCT FROM 'approved-isolated-test' THEN RAISE EXCEPTION 'Isolated review only' USING ERRCODE='42501'; END IF;
+ SELECT * INTO j FROM amimaper_private.credential_handoff_journal WHERE operation_id=p_operation;
+ IF NOT FOUND OR j.state<>'issued' OR j.auth_user_id IS DISTINCT FROM p_auth OR j.target_id IS DISTINCT FROM p_target OR j.expires_at<=clock_timestamp()
+ THEN RETURN false; END IF;
+ IF amimaper_private.worker_handoff_identity(p_operation,p_auth,p_target,j.purpose) IS DISTINCT FROM true THEN RETURN false; END IF;
+ UPDATE amimaper_private.credential_handoff_journal SET state='consumed',ended_at=clock_timestamp(),ended_by=current_user
+ WHERE operation_id=p_operation AND state='issued' AND expires_at>clock_timestamp();
+ RETURN FOUND;
+END $body$;
+REVOKE ALL ON FUNCTION amimaper_private.record_worker_handoff(uuid,uuid,text,text,integer),amimaper_private.consume_worker_handoff(uuid,uuid,text) FROM PUBLIC,anon,authenticated,service_role,authenticator;
 ROLLBACK;

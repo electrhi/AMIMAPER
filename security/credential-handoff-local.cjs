@@ -67,6 +67,6 @@ async function provisionLocalWorkerForHandoff({api,caller,service,handoff},{targ
  if(process.env.AMIMAPER_ISOLATED_STACK_TEST!=='true'||api!=='http://127.0.0.1:54321')throw Error('ISOLATED_ONLY');
  handoff.assertAvailable(operationId);
  const issued=await require('./auth-provision-local-candidate.cjs').provisionLocalWorker({api,caller,service},{target,operationId});
- try{return handoff.issue({...issued,target});}catch{throw Error('HANDOFF_PENDING_REVIEW');}
+ try{return await handoff.issue({...issued,target,purpose:'worker_provision'});}catch{throw Error('HANDOFF_PENDING_REVIEW');}
 }
 module.exports={createCredentialHandoff,provisionLocalWorkerForHandoff};

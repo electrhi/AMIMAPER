@@ -107,9 +107,10 @@ async function checkRealBrowser({api,anonKey,service,admin,sql,expect,options,to
   browser=await chromium.launch({headless:true});
   sql("INSERT INTO public.users(id,data_file,worker_type,can_view_others,info,password) VALUES("+q(workerId)+",'old.xlsx','모뎀작업자',false,'OFF','browser-fixture'),("+q(adminId)+",'','관리자',false,'OFF','browser-fixture');");
   const issued=await provisionLocalWorker({api,caller:admin,service},{target:workerId,operationId:randomUUID()});
+  const workerInitial=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:issued.operationId,authId:issued.authId,target:workerId,password:issued.password,purpose:"worker_provision"});
   const workerPw=newPassword(),w=await contextFor();
   try{
-   await login(w.page,workerId,issued.password);
+   await login(w.page,workerId,workerInitial);
    await w.page.getByRole("heading",{name:"최초 비밀번호 변경 필요"}).waitFor();
    assert.equal(w.reads(),0);
    await w.page.reload();await w.page.getByRole("heading",{name:"최초 비밀번호 변경 필요"}).waitFor();

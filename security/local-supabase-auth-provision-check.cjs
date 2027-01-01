@@ -3,7 +3,9 @@ const assert=require("node:assert/strict");
 const {randomUUID,randomBytes}=require("node:crypto");
 const {createClient}=require("@supabase/supabase-js");
 const {provisionLocalWorker}=require("./auth-provision-local-candidate.cjs");
-const {createCredentialHandoff,provisionLocalWorkerForHandoff}=require("./credential-handoff-local.cjs");
+const {provisionLocalWorkerForHandoff}=require("./credential-handoff-local.cjs");
+const {createAuditedAdminHandoff}=require("./credential-handoff-audited-local.cjs");
+const {auditedAdminDelivery,localHandoffJournal}=require("./local-supabase-audited-admin-handoff-check.cjs");
 async function checkProvision({api,anonKey,service,admin,worker,sql,expect,options}){
  const {legacyIdPreviewEmail,signInWithLegacyIdPreview}=await import("../src/auth-login-id.js");
  const ids=["fixture-provision-ok","fixture-provision-fail","fixture-provision-collision","fixture-provision-rename","fixture-provision-unknown","fixture-provision-password-fail","fixture-provision-unclaimed"];
@@ -11,7 +13,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
  const names=ids.map(q).join(",");
  const baseline=sql("SELECT count(*) FROM amimaper_private.auth_links;");
  const client=createClient(api,anonKey,options),anon=createClient(api,anonKey,options);
- const handoff=createCredentialHandoff({api});
+ const handoff=createAuditedAdminHandoff({api,journal:localHandoffJournal(sql,"worker_provision")});
  const provision=(target,operationId=randomUUID(),svc=service,caller=admin)=>provisionLocalWorker({api,caller,service:svc},{target,operationId});
  const state=op=>sql("SELECT state FROM amimaper_private.auth_provision_jobs WHERE operation_id="+q(op)+";");
  const create=async(target,op,password)=>expect(await service.auth.admin.createUser({email:await legacyIdPreviewEmail(target),password,email_confirm:true,app_metadata:{amimaper_provision_operation:op}})).user;
@@ -26,10 +28,11 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   assert.equal((await admin.rpc("amimaper_finish_auth_provision",{p_operation:randomUUID(),p_auth_user:randomUUID()})).error?.code,"42501");
   const ok=await provisionLocalWorkerForHandoff({api,caller:admin,service,handoff},{target:ids[0],operationId:randomUUID()});
   assert.equal(state(ok.operationId),"linked");assert(!("password" in ok));
-  assert.throws(()=>handoff.claim({...ok,recipientVerified:false}),/HANDOFF_UNAVAILABLE/);
-  assert.throws(()=>handoff.claim({...ok,target:ids[1],recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
-  const initialPassword=handoff.claim({...ok,recipientVerified:true});
-  assert.throws(()=>handoff.claim({...ok,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  await assert.rejects(handoff.claim({...ok,recipientVerified:false}),/HANDOFF_UNAVAILABLE/);
+  await assert.rejects(handoff.claim({...ok,target:ids[1],recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  const initialPassword=await handoff.claim({...ok,recipientVerified:true});
+  await assert.rejects(handoff.claim({...ok,recipientVerified:true}),/HANDOFF_UNAVAILABLE/);
+  assert.equal(sql("SELECT state FROM amimaper_private.credential_handoff_journal WHERE operation_id="+q(ok.operationId)+";"),"consumed");
   assert.equal(handoff.audit()[0].state,"consumed");
   assert(!JSON.stringify(handoff.audit()).includes(initialPassword));
   assert(!JSON.stringify(handoff.audit()).includes(ok.claimCode));
@@ -44,6 +47,13 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   await require("./local-supabase-unclaimed-reissue-check.cjs").checkUnclaimedReissue({api,anonKey,service,admin,sql,expect,options,target:ids[6]});
   const pending=await provision(ids[5]);
   expect(await signInWithLegacyIdPreview(client,ids[5],pending.password));
+  assert.equal(expect(await client.rpc("amimaper_login_gate")),"review_required");
+  assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error?.code,"42501");
+  assert.deepEqual(expect(await client.rpc("amimaper_auth_profile")),[]);
+  const delivered=await auditedAdminDelivery({api,sql,operationId:pending.operationId,authId:pending.authId,target:ids[5],password:pending.password,purpose:"worker_provision"});
+  assert.equal(delivered,pending.password);
+  assert.equal(expect(await client.rpc("amimaper_login_gate")),"password_change_required");
+  console.log("PASS worker with leaked initial password cannot start without durable audit");
   const {changeInitialPassword}=require("./auth-first-login-local-candidate.cjs");
   const badOp=randomUUID(),newPassword="New-"+randomBytes(20).toString("hex")+"!a9";
   const uncertain={auth:service.auth,rpc:async()=>({error:{code:"fixture-failure"}})};
@@ -60,6 +70,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
   const failService={auth:{admin:{createUser:async args=>{const r=await service.auth.admin.createUser(args);created=r.data?.user;return r;}}},rpc:async()=>({error:{code:"fixture-failure"}})};
   await assert.rejects(provisionLocalWorkerForHandoff({api,caller:admin,service:failService,handoff},{target:ids[1],operationId:failed}),/PROVISION_PENDING_REVIEW/);
   assert(!handoff.audit().some(r=>r.operationId===failed));
+  assert.equal(sql("SELECT count(*) FROM amimaper_private.credential_handoff_journal WHERE operation_id="+q(failed)+";"),"0");
   assert(created?.id);assert.equal(state(failed),"pending");
   assert.equal(sql("SELECT count(*) FROM amimaper_private.auth_links WHERE legacy_user_id="+q(ids[1])+";"),"0");
   await assert.rejects(provision(ids[1]),/PROVISION_RESERVATION_NOT_CONFIRMED/);
@@ -85,7 +96,7 @@ async function checkProvision({api,anonKey,service,admin,worker,sql,expect,optio
  }finally{
   handoff.close();
   await client.auth.signOut({scope:"local"});
-  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_reissues WHERE target_id IN ("+names+");");
+  sql("DELETE FROM public.users WHERE id IN ("+names+"); DELETE FROM amimaper_private.auth_provision_jobs WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_recoveries WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.first_login_reissues WHERE target_id IN ("+names+"); DELETE FROM amimaper_private.credential_handoff_journal WHERE target_id IN ("+names+");");
   for(const id of ids){
    const alias=await legacyIdPreviewEmail(id);
    const authId=sql("SELECT id FROM auth.users WHERE email="+q(alias)+";");

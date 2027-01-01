@@ -74,6 +74,13 @@ async function checkFirstLoginRecovery({api,anonKey,service,client,sql,expect,op
  assert((await stale.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error);
  await probe.auth.signOut({scope:"local"});
  expect(await signInWithLegacyIdPreview(client,target,temporary));
+ if(!isAdmin){
+  assert.equal(expect(await client.rpc("amimaper_login_gate")),"review_required");
+  assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:randomUUID()})).error?.code,"42501");
+  const received=await require("./local-supabase-audited-admin-handoff-check.cjs").auditedAdminDelivery({api,sql,operationId:op,authId,target,password:temporary,purpose:"worker_recovery"});
+  assert.equal(received,temporary);
+  console.log("PASS worker recovery requires current durable delivery rather than prior consumed audit");
+ }
  if(isAdmin){assert.equal(expect(await client.rpc("amimaper_login_gate")),"mfa_required");await mfa(client);}
  assert.equal(expect(await client.rpc("amimaper_login_gate")),"password_change_required");
  for(const retired of [previous,op])assert.equal((await client.rpc("amimaper_begin_first_login_change",{p_operation:retired})).error?.code,"55000");
