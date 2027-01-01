@@ -1,5 +1,8 @@
 import { createClient } from "@supabase/supabase-js";
 import * as XLSX from "xlsx";
+import { AUTH_MAP_PREVIEW, getWorkPreviewClient } from "./auth-session.js";
+import { verifiedWorkerMapProfile, authenticatedPopupProfile } from "./auth-map-profile.js";
+import { loadExcelRows as loadVerifiedExcelRows } from "./excel-cache.js";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_KEY;
@@ -127,6 +130,7 @@ const makeContactRow = (row, rowIndex) => {
 };
 
 const loadContactsForCurrentUser = async (force = false) => {
+  if (AUTH_MAP_PREVIEW) return [];
   let userId = "";
   try {
     userId = normalizeText(localStorage.getItem(USER_ID_STORAGE_KEY));
@@ -350,6 +354,16 @@ const setPhoneButtonState = (button, phone) => {
   button.style.opacity = phone ? "1" : "0.6";
 };
 
+const securePhoneByButton = new WeakMap();
+const verifyPhonePopup = async (popup, expected) => {
+  if (!expected || !popup.isConnected || popup.dataset.amimapInfo !== "OFF" ||
+      supabase !== getWorkPreviewClient()) throw Error("Contact access denied");
+  const p = await verifiedWorkerMapProfile(supabase, expected);
+  if (String(p.info || "OFF").trim().toUpperCase() === "ON" || !popup.isConnected ||
+      popup.dataset.amimapInfo !== "OFF") throw Error("Contact access denied");
+  return p;
+};
+
 const resolvePhoneForPopup = async (popup, button) => {
   if (popup.getAttribute(POPUP_RESOLVED_ATTR) === "1") return;
 
@@ -357,6 +371,28 @@ const resolvePhoneForPopup = async (popup, button) => {
   button.title = "고객연락처 확인 중";
   button.style.opacity = "0.6";
 
+  if (AUTH_MAP_PREVIEW) {
+    const expected = authenticatedPopupProfile(popup);
+    try {
+      const p = await verifyPhonePopup(popup, expected);
+      const raw = await loadVerifiedExcelRows(p.data_file, async name => {
+        const {data,error}=await supabase.storage.from("excels").download(name);
+        if(error)throw error;
+        return data;
+      }, {defval:"",raw:false});
+      await verifyPhonePopup(popup, expected);
+      if (!button.isConnected) return;
+      const rows = raw.map(makeContactRow).filter(row => row.phones.length > 0);
+      const phone = pickPreferredPhone(collectRowsForPopup(popup, rows));
+      securePhoneByButton.set(button,{expected,phone});
+      popup.setAttribute(POPUP_RESOLVED_ATTR, "1");
+      setPhoneButtonState(button,phone);
+    } catch {
+      securePhoneByButton.delete(button);
+      setPhoneButtonState(button,"");
+    }
+    return;
+  }
   const rows = await loadContactsForCurrentUser();
   const markerRows = collectRowsForPopup(popup, rows);
   const phone = pickPreferredPhone(markerRows);
@@ -385,7 +421,7 @@ const injectPhoneButton = (popup) => {
   phoneButton.style.cursor = "pointer";
   phoneButton.setAttribute("aria-label", "고객에게 전화 걸기");
 
-  phoneButton.addEventListener("click", (event) => {
+  phoneButton.addEventListener("click", async (event) => {
     event.preventDefault();
     event.stopPropagation();
 
@@ -394,12 +430,24 @@ const injectPhoneButton = (popup) => {
       return;
     }
 
-    const phone = normalizePhoneNumber(phoneButton.dataset.phone);
+    const binding = AUTH_MAP_PREVIEW ? securePhoneByButton.get(phoneButton) : null;
+    const phone = normalizePhoneNumber(AUTH_MAP_PREVIEW ? binding?.phone : phoneButton.dataset.phone);
     if (!phone) {
       alert("이 마커에 사용할 수 있는 고객연락처가 없습니다.");
       return;
     }
 
+    if (AUTH_MAP_PREVIEW) {
+      try {
+        await verifyPhonePopup(popup,binding?.expected);
+        if(!phoneButton.isConnected || securePhoneByButton.get(phoneButton)!==binding) throw Error("Popup changed");
+      } catch {
+        securePhoneByButton.delete(phoneButton);
+        setPhoneButtonState(phoneButton,"");
+        alert("인증 또는 연락처 조회 권한을 확인할 수 없습니다.");
+        return;
+      }
+    }
     window.location.href = `tel:${phone}`;
   });
 
@@ -492,6 +540,8 @@ const startPopupObserver = () => {
 };
 
 const startContactPreload = () => {
+  // Auth map uses freshly verified profiles on popup access, never legacy stored IDs.
+  if (AUTH_MAP_PREVIEW) return;
   const tick = () => {
     let userId = "";
     try {

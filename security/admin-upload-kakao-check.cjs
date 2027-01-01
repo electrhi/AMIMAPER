@@ -1,0 +1,38 @@
+const assert=require("node:assert/strict");
+const {createKakaoLookup,queries,pickBestPlace,GeocoderUnavailable}=require("./admin-upload-kakao.cjs");
+const {prepareNextBatch}=require("./admin-upload-prepare.cjs");
+const {processDurableBatch}=require("./admin-upload-batch.cjs");
+const env={AMIMAPER_LOCAL_KAKAO_ENABLED:"true",AMIMAPER_LOCAL_KAKAO_TEST_DATA:"confirmed",AMIMAPER_LOCAL_KAKAO_REST_API_KEY:"synthetic_fixture_key_123"};
+const op="80000000-0000-0000-0000-000000000001",claim="82000000-0000-0000-0000-000000000001";
+(async()=>{
+ let calls=[],handler;
+ const transport=async(url,opts)=>{
+  assert.equal(url.origin,"https://dapi.kakao.com");assert.equal(opts.redirect,"error");assert.equal(opts.headers.Authorization,"KakaoAK "+env.AMIMAPER_LOCAL_KAKAO_REST_API_KEY);assert.equal(opts.method,"GET");assert(opts.signal);
+  calls.push([url.pathname,Object.fromEntries(url.searchParams)]);
+  const result=await handler(url.pathname,Object.fromEntries(url.searchParams));
+  return result instanceof Response?result:new Response(JSON.stringify({documents:result}),{headers:{"Content-Type":"application/json"}});
+ };
+ assert.equal(createKakaoLookup({},transport),undefined);
+ assert.throws(()=>createKakaoLookup({...env,AMIMAPER_LOCAL_KAKAO_TEST_DATA:""},transport),/CONFIRMATION/);
+ assert.throws(()=>createKakaoLookup({...env,AMIMAPER_LOCAL_KAKAO_REST_API_KEY:""},transport),/KEY_REQUIRED/);
+ const lookup=createKakaoLookup(env,transport);
+ assert.deepEqual(queries("  가상　주소 1-0 번지 "),["가상 주소 1-0 번지","가상 주소 1-0","가상 주소 1 번지","가상주소1-0번지"]);
+ handler=()=>[{x:"127",y:"36",road_address:{address_name:"가상로",building_name:"가상 아파트"}}];
+ assert.deepEqual(await lookup("가상 주소"),{lat:"36",lng:"127",road_address:"가상로",building_name:"가상 아파트",building_source:"address"});assert.equal(calls.length,1);
+ calls=[];handler=(path,p)=>path.endsWith("address.json")&&path.includes("search/")?(p.query==="가상 1"?[{x:"127",y:"36",road_address:{address_name:"가상로"}}]:[]):path.includes("coord2address")?[{road_address:{building_name:"역변환 건물"}}]:[];
+ assert.deepEqual(await lookup("가상 1 번지"),{lat:"36",lng:"127",road_address:"가상로",building_name:"역변환 건물",building_source:"coord2address"});
+ assert.equal(calls[1][1].query,"가상 1");assert.equal(calls.at(-1)[1].input_coord,"WGS84");
+ calls=[];handler=(path,p)=>path.includes("search/address")?[]:path.includes("coord2address")?[{road_address:{address_name:"가상로"}}]:p.radius?[{place_name:"가상 카페",category_group_code:"CE7",distance:"5"},{place_name:"가상 아파트",category_name:"아파트",distance:"100",place_url:"https://example.invalid/place"}]:[{x:"127",y:"36"}];
+ const place=await lookup("가상 주소");assert.equal(place.building_source,"keyword_places");assert.equal(place.building_name,"가상 아파트");assert.equal(place.place_meta.distance_m,100);assert.equal(calls.at(-1)[1].radius,"150");assert.equal(calls.at(-1)[1].sort,"distance");
+ assert.equal(pickBestPlace([{place_name:"건물",distance:"121"}]).distance_m,121);
+ calls=[];handler=()=>[];assert.equal(await lookup("가상 주소"),null);assert.equal(calls.length,4);
+ handler=()=>new Response("private provider detail",{status:429});await assert.rejects(lookup("가상 주소"),GeocoderUnavailable);
+ handler=()=>new Response('{"not_documents":[]}',{status:200});await assert.rejects(lookup("가상 주소"),GeocoderUnavailable);
+ const plan={pendingAddresses:["가상 1","가상 2"],geoCache:Object.create(null)};
+ handler=()=>new Response("denied",{status:401});await assert.rejects(prepareNextBatch(plan,lookup),GeocoderUnavailable);
+ let rpcCalls=[];
+ const rpc=async(name,p)=>{rpcCalls.push(name);if(name==="amimaper_claim_upload_batch")return {done:false,batch_id:p.p_batch,processed:0,total:2,addresses:plan.pendingAddresses};throw Error("unexpected commit");};
+ await assert.rejects(processDurableBatch({rpc,lookup},op,claim),GeocoderUnavailable);assert.deepEqual(rpcCalls,["amimaper_claim_upload_batch"]);
+ handler=()=>[];const unresolved=await prepareNextBatch(plan,lookup);assert.deepEqual(unresolved.pendingAddresses,[]);assert.equal(Object.keys(unresolved.geoCache).length,0);
+ console.log("PASS Kakao v7 lookup parity, address variants, reverse/place enrichment, no-result handling and provider-failure batch stop");
+})().catch(e=>{console.error(e);process.exitCode=1;});

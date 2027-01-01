@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import {createWorkRpcPreview} from "../src/work-rpc-preview.js";
+let calls=[],user={id:"synthetic"},failure=null;
+const client={auth:{getUser:async()=>({data:{user}})},rpc:async(name,args)=>{calls.push({name,args});return {data:[],error:failure}}};
+assert.throws(()=>createWorkRpcPreview(client));
+const api=createWorkRpcPreview(client,true);
+await api.saveStatus("test.xlsx",[{meter_id:"001",address:"가상",lat:36,lng:127,user_id:"forged"}],"교체");
+assert.deepEqual(calls[0].args,{p_file:"test.xlsx",p_rows:[{meter_id:"001",address:"가상",lat:36,lng:127}],p_status:"교체",p_no_coord:false});
+await api.saveStatus("test.xlsx",[{meter_id:"002",address:"미좌표"}],"완료",true);
+assert.equal(calls[1].args.p_rows[0].lat,null);
+assert.equal(calls[1].args.p_no_coord,true);
+user=null;await assert.rejects(api.adminLocations());assert.equal(calls.length,2);
+user={id:"synthetic"};failure=Error("Forbidden");await assert.rejects(api.saveStatus("other.xlsx",[],"완료"));assert.equal(calls.length,3);
+console.log("PASS work RPC adapter");
